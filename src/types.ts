@@ -87,6 +87,7 @@ export interface AtlasState {
   updatedAt: string
   analyzedMessageId: string | null
   analyzedMessageCount: number
+  lastTurnChanges?: string[]
   stale: boolean
   staleReason: string
   currentLocation: string

@@ -3,6 +3,7 @@ import {
   emptyAtlasState,
 } from './geometry.js'
 import { migrateLastInternalState, applyStateDelta, type InternalState } from './internal-state.js'
+import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
 import { assessGeneration, sameSourceRevision, type GenerationStart } from './generation-policy.js'
 import { buildRebuildPrompt, extractUnifiedDelta, REBUILD_SYSTEM_PROMPT } from './unified-prompt.js'
@@ -712,6 +713,7 @@ async function runAnalysis(
       updatedAt: new Date().toISOString(),
       analyzedMessageId: latestSource.id,
       analyzedMessageCount: history.totalRead,
+      lastTurnChanges: update ? summarizeTurn(seedState, nextInternalState, baseMap, patchedAtlas) : undefined,
       stale: false,
       staleReason: '',
     }

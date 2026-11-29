@@ -72,6 +72,7 @@ test('a settled chat analyzes just the newest exchange against JSON; sparse save
   expect(req.reasoning).toEqual({source:'inherit'})
   expect(status.status).toBe('ready')
   expect(status.internalState.sections.world).toContain('<user_pos>Beside the bench</user_pos>')
+  expect(status.state.lastTurnChanges).toEqual(['Position: Beside the bench'])
   expect(status.internalState.sections.world).toContain('<ct>29</ct>')
   expect(status.internalState.sections.inv).toBe(legacy().internalState.sections.inv)
   expect(h.files.get(legacyKey)).toEqual(legacy())

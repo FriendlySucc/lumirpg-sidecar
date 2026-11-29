@@ -1,4 +1,5 @@
 import {
+  cleanText,
   computeViewBox,
   connectorSegment,
   defaultPinColor,
@@ -40,6 +41,13 @@ const STYLES = `
 }
 .la-root * { box-sizing: border-box; }
 .la-inline { min-width: 0; max-width: 100%; white-space: normal; margin: 0.5em 0 0.75em; border: 1px solid #3a332a; border-radius: 8px; background: #0f0d0b; color: #e8e4df; font: inherit; }
+.la-quick { display: grid; gap: .35em; padding: .55em .8em; background: #191715; border: 1px solid #44382b; border-radius: 8px; color: #e8ded0; font: .95em/1.45 var(--lumiverse-font-family, system-ui, sans-serif); }
+.la-quick[hidden], .la-quick-actions > [hidden], .la-section-grid[hidden] { display: none; }
+.la-quick-actions { display: flex; flex-wrap: wrap; gap: .35em; }
+.la-quick-actions button { min-height: 2.4em; }
+.la-quick-line { overflow-wrap: anywhere; }
+.la-quick-recap { color: #c9d9b5; }
+.la-health-body { padding: .7em; white-space: pre-wrap; overflow-wrap: anywhere; }
 .la-inline > summary { cursor: pointer; padding: 0.65em 0.85em; font-weight: 700; overflow-wrap: anywhere; }
 .la-inline > summary:focus-visible { outline: 2px solid #c4973c; outline-offset: -2px; }
 .la-inline > .la-root { height: auto; min-width: 0; max-height: 56dvh; border-radius: 0 0 8px 8px; }
@@ -911,12 +919,18 @@ export function setup(ctx: SpindleFrontendContext) {
   const ledgerBody = el('div', 'la-section-body la-ledger-body')
   ledgerSection.append(ledgerHead, ledgerBody)
 
+  const healthSection = el('section', 'la-section la-health')
+  healthSection.append(el('div', 'la-section-head', '♥ Health & Conditions'))
+  const healthBody = el('div', 'la-health-body')
+  healthSection.append(healthBody)
   browser.append(mapSection, statesSection, ledgerSection)
+  if (messageMount) browser.append(healthSection)
   const content = messageMount ? el('div', 'la-inline-content') : root
   const viewControls = el('div', 'la-view-controls')
   const navigation = el('nav', 'la-section-grid')
   navigation.setAttribute('aria-label', 'Atlas sections')
-  const views = { map: mapSection, states: statesSection, ledger: ledgerSection }
+  const views = { map: mapSection, states: statesSection, ledger: ledgerSection, health: healthSection }
+  let quickMode = false
   let selectedView: keyof typeof views = 'map'
   type PickId = StateSectionId | 'map' | 'ledger'
   const viewButtons = new Map<PickId, HTMLButtonElement>()
@@ -956,6 +970,22 @@ export function setup(ctx: SpindleFrontendContext) {
   content.append(errorBanner, staleBanner, thinkingBox, browser)
   let inline: HTMLDetailsElement | undefined
   const summary = el('summary', undefined, 'LumiAtlas')
+  const quick = el('section', 'la-quick')
+  quick.setAttribute('aria-label', 'Atlas quick status')
+  const quickStatus = el('div', 'la-quick-line')
+  const quickRecap = el('div', 'la-quick-line la-quick-recap')
+  quickRecap.setAttribute('role', 'status')
+  const quickActions = el('div', 'la-quick-actions')
+  const quickButtons = new Map<'map' | 'inv' | 'health' | 'ledger' | 'full', HTMLButtonElement>()
+  for (const [id, label] of [['map','🗺 Map'], ['inv','🎒 Inventory'], ['health','♥ Health'], ['ledger','📒 Ledger'], ['full','Full Atlas']] as const) {
+    const button = el('button', 'la-btn', label)
+    button.type = 'button'
+    button.dataset.quick = id
+    // The Ledger shortcut is inserted only when a valid reveal exists.
+    if (id !== 'ledger') quickActions.append(button)
+    quickButtons.set(id, button)
+  }
+  quick.append(quickStatus, quickRecap, quickActions)
   if (messageMount) {
     inline = el('details', 'la-inline')
     inline.append(summary, root)
@@ -983,7 +1013,7 @@ export function setup(ctx: SpindleFrontendContext) {
     // its virtual row so Lumiverse can measure it and replay it on remount.
     const footer = bubble.querySelector('[data-spindle-mount="message_footer"]')
     wrapper = ctx.dom.inject(footer ?? bubble, '', 'beforeend')
-    wrapper.append(inline)
+    wrapper.append(quick, inline)
     attachedId = latest
   }
   if (inline) {
@@ -1394,6 +1424,17 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
 
+  function savedCondition(): string {
+    const raw = state.internalState?.sections.inv
+    if (!raw || /<!\s*(?:DOCTYPE|ENTITY)/i.test(raw)) return ''
+    const parsed = new window.DOMParser().parseFromString(`<root xmlns:state="urn:lumi-atlas:state">${raw}</root>`, 'application/xml')
+    if (parsed.querySelector('parsererror')) return ''
+    const section = parsed.documentElement.firstElementChild
+    if (section?.tagName !== 'state:inv') return ''
+    const fields = Array.from(section.children).filter(node => node.tagName === 'status')
+    return fields.length === 1 && !fields[0].children.length ? (fields[0].textContent ?? '').replace(/\u2800/g, ' ').trim() : ''
+  }
+
   // ── Render All ──
   function renderAll(): void {
     if (state.destroyed) return
@@ -1401,6 +1442,26 @@ export function setup(ctx: SpindleFrontendContext) {
     locationEl.textContent = state.atlas?.currentLocation && state.atlas.currentLocation !== 'Unknown' ? state.atlas.currentLocation : 'LumiAtlas'
     subtitleEl.textContent = state.statusMessage
     if (inline) {
+      const ledgerAvailable = !state.atlas?.stale && Boolean(revealedLedger(state.internalState?.ledger))
+      const ledgerButton = quickButtons.get('ledger')!
+      if (ledgerAvailable && !ledgerButton.parentElement) quickActions.insertBefore(ledgerButton, quickButtons.get('full')!)
+      if (!ledgerAvailable) {
+        ledgerButton.remove()
+        if (selectedView === 'ledger') selectedView = 'map'
+      }
+      const fullLedgerButton = viewButtons.get('ledger')
+      if (fullLedgerButton) fullLedgerButton.hidden = !ledgerAvailable
+      navigation.hidden = quickMode
+      settingsBtn.hidden = quickMode
+      const condition = savedCondition()
+      const local = state.atlas?.maps.local
+      const place = local?.tiles.find(tile => tile.id === local.currentTileId)?.name || state.atlas?.currentLocation
+      quickStatus.textContent = [place && place !== 'Unknown' ? place : 'Atlas', condition ? `Health: ${cleanText(condition, 95)}` : 'Health: not recorded'].join(' · ')
+      const changes = state.atlas?.lastTurnChanges
+      quickRecap.textContent = state.atlas?.stale ? 'Atlas needs reconciliation' : state.error ? 'Atlas update failed' : state.busy ? 'Checking the latest reply…' : Array.isArray(changes) ? (changes.length ? changes.slice(0, 3).join(' · ') : 'No tracked changes last turn') : ''
+      quickRecap.hidden = !quickRecap.textContent
+      if (selectedView === 'health') healthBody.textContent = condition || 'No conditions recorded. HP is not currently tracked.'
+      quick.hidden = !state.activeChatId
       inline.hidden = !state.activeChatId
       summary.textContent = state.busy ? 'LumiAtlas · Updating…' : state.error ? 'LumiAtlas · Update failed' : state.atlas?.stale ? 'LumiAtlas · Needs rebuild' : 'LumiAtlas'
     }
@@ -1580,6 +1641,33 @@ export function setup(ctx: SpindleFrontendContext) {
     renderSidebar()
     renderStateContent()
   })
+
+  if (inline) {
+    const disclosure = inline
+    on(summary, 'click', () => {
+      if (!disclosure.open) {
+        quickMode = false
+        if (selectedView === 'health') selectedView = 'map'
+        renderAll()
+      }
+    })
+    for (const [id, button] of quickButtons) on(button, 'click', () => {
+      const current = selectedView === 'states' ? state.stateSection : selectedView
+      if (id !== 'full' && quickMode && disclosure.open && current === id) {
+        disclosure.open = false
+        return
+      }
+      state.settingsOpen = false
+      quickMode = id !== 'full'
+      if (id === 'inv') { selectedView = 'states'; state.stateSection = 'inv' }
+      else if (id !== 'full') selectedView = id
+      else if (selectedView === 'health') selectedView = 'map'
+      disclosure.open = true
+      content.scrollTop = 0
+      renderAll()
+      summary.focus({preventScroll: true})
+    })
+  }
 
   for (const [id, button] of viewButtons) {
     on(button, 'click', () => {
@@ -1771,6 +1859,8 @@ export function setup(ctx: SpindleFrontendContext) {
       ? ((payload as Record<string, unknown>).chatId as string) : null
     if (inline && state.activeChatId !== nextId) {
       inline.open = false
+      quickMode = false
+      selectedView = 'map'
       state.settingsOpen = false
       detachMessagePanel()
     }

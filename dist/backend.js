@@ -1237,6 +1237,43 @@ ${parts.join(`
 `);
 }
 
+// src/turn-recap.ts
+function summarizeTurn(before, after, oldAtlas, newAtlas) {
+  const changes = [];
+  const field = (state, section, name) => {
+    const xml = state.sections[section];
+    if (!xml)
+      return "";
+    const nodes = sectionRoot(xml, section).children.filter((n) => n.name === name && !n.children.length);
+    return nodes.length === 1 ? cleanText(nodeText(xml, nodes[0]), 130) : "";
+  };
+  for (const [section, key, label] of [
+    ["world", "loc", "Location"],
+    ["world", "user_pos", "Position"],
+    ["world", "date", "Date"],
+    ["world", "time", "Time"],
+    ["world", "weather", "Weather"],
+    ["inv", "status", "Condition"]
+  ]) {
+    const next = field(after, section, key);
+    if (next && next !== field(before, section, key))
+      changes.push(`${label}: ${next}`);
+  }
+  for (const [section, key, label] of [["inv", "inv", "Backpack"], ["inv", "titles", "Traits"]]) {
+    if (field(after, section, key) !== field(before, section, key))
+      changes.push(`${label} updated`);
+  }
+  const old = oldAtlas.maps.local, next = newAtlas.maps.local;
+  if (old.id !== next.id || old.currentTileId !== next.currentTileId) {
+    const tile = next.tiles.find((t) => t.id === next.currentTileId);
+    if (tile)
+      changes.push(`Map: ${tile.name}`);
+  }
+  if (changes.length === 0 && (Object.keys(after.sections).some((k) => k !== "world" && after.sections[k] !== before.sections[k]) || JSON.stringify(oldAtlas.maps) !== JSON.stringify(newAtlas.maps)))
+    changes.push("Atlas records updated");
+  return changes;
+}
+
 // src/map-delta.ts
 function object(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
@@ -3056,6 +3093,7 @@ async function runAnalysis(rt, mode, trigger, origin, expected) {
       updatedAt: new Date().toISOString(),
       analyzedMessageId: latestSource.id,
       analyzedMessageCount: history.totalRead,
+      lastTurnChanges: update ? summarizeTurn(seedState, nextInternalState, baseMap, patchedAtlas) : undefined,
       stale: false,
       staleReason: ""
     };

@@ -303,6 +303,14 @@ describe('LumiAtlas frontend host lifecycle', () => {
     const panel = first.querySelector('details')!
     expect(panel).not.toBeNull()
     expect(panel.open).toBe(false)
+    const hud = first.querySelector<HTMLElement>('[aria-label="Atlas quick status"]')!
+    expect(hud.textContent).toContain('Health')
+    expect(hud.querySelector('[data-quick="ledger"]')).toBeNull()
+    hud.querySelector<HTMLButtonElement>('[data-quick="health"]')!.click()
+    expect(panel.open).toBe(true)
+    expect(panel.querySelector<HTMLElement>('.la-section-grid')?.hidden).toBe(true)
+    expect(panel.querySelector('.la-health')?.textContent).toContain('No conditions recorded')
+    panel.querySelector('summary')!.click()
     panel.querySelector('summary')!.click()
     expect(panel.open).toBe(true)
     const settings = panel.querySelector<HTMLButtonElement>('button[aria-label="Atlas settings"]')!
@@ -324,7 +332,7 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(nav).not.toBeNull()
     expect(nav.querySelectorAll('button')).toHaveLength(20)
     expect(pick('map').getAttribute('aria-pressed')).toBe('true')
-    expect(panels.map(p => p.hidden)).toEqual([false, true, true])
+    expect(panels.map(p => p.hidden)).toEqual([false, true, true, true])
     pick('inv').click()
     expect(pick('inv').getAttribute('aria-pressed')).toBe('true')
     expect(pick('inv').dataset.stateTone).toBe('inventory')
@@ -333,10 +341,21 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(panels[1].dataset.stateTone).toBe('relationships')
     pick('inv').click()
     expect(pick('map').getAttribute('aria-pressed')).toBe('false')
-    expect(panels.map(p => p.hidden)).toEqual([true, false, true])
+    expect(panels.map(p => p.hidden)).toEqual([true, false, true, true])
     expect(panel.querySelector<HTMLElement>('.la-map-controls')?.hidden).toBe(true)
-    pick('ledger').click()
-    expect(panels.map(p => p.hidden)).toEqual([true, true, false])
+    expect(pick('ledger').hidden).toBe(true)
+    host.emitBackend({ type: 'status', chatId: 'chat_abc', status: 'ready', message: 'Ready',
+      state: { ...makeSampleState('chat_abc'), lastTurnChanges: ['Position: Beside the bench'] },
+      internalState: { sections: { inv: '<state:inv><status>Bruised ribs</status></state:inv>' },
+        ledger: '<details class="ldg-source"><activation>REVEALED</activation><stat>Level 2</stat></details>' } })
+    expect(hud.textContent).toContain('Position: Beside the bench')
+    expect(hud.textContent).toContain('Bruised ribs')
+    expect(pick('ledger').hidden).toBe(false)
+    hud.querySelector<HTMLButtonElement>('[data-quick="ledger"]')!.click()
+    expect(panels.map(p => p.hidden)).toEqual([true, true, false, true])
+    expect(panels[2].textContent).toContain('Level 2')
+    hud.querySelector<HTMLButtonElement>('[data-quick="full"]')!.click()
+    expect((nav as HTMLElement).hidden).toBe(false)
     pick('map').click()
     expect(panel.querySelector<HTMLElement>('.la-map-controls')?.hidden).toBe(false)
     pick('inv').click()
