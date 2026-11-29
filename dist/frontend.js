@@ -1425,17 +1425,19 @@ var STYLES = `
 .la-inline { min-width: 0; max-width: 100%; white-space: normal; margin: 0.5em 0 0.75em; border: 1px solid #3a332a; border-radius: 8px; background: #0f0d0b; color: #e8e4df; font: inherit; }
 .la-inline > summary { cursor: pointer; padding: 0.65em 0.85em; font-weight: 700; overflow-wrap: anywhere; }
 .la-inline > summary:focus-visible { outline: 2px solid #c4973c; outline-offset: -2px; }
-.la-inline > .la-root { height: auto; min-width: 0; max-height: 46dvh; border-radius: 0 0 8px 8px; }
+.la-inline > .la-root { height: auto; min-width: 0; max-height: 56dvh; border-radius: 0 0 8px 8px; }
 .la-view-controls { display: flex; flex-direction: column; flex: none; gap: 0.45em; max-height: 28dvh; overflow-y: auto; }
 .la-section-grid { display: flex; flex-wrap: wrap; gap: 0.35em; min-width: 0; }
-.la-section-grid .la-section-pick { display: inline-flex; align-items: center; gap: 0.4em; min-height: 2.3em; text-align: left; max-width: 100%; }
+.la-section-grid .la-section-pick { display: inline-flex; align-items: center; gap: 0.4em; min-height: 2.65em; padding-inline: 0.8em; text-align: left; max-width: 100%; }
 .la-section-grid .la-section-glyph { flex: none; }
 .la-section-grid .la-section-pick[aria-pressed="true"] { border-color: #db9c55; background: #342317; color: #ffe0b2; }
 .la-section-grid .la-section-pick:focus-visible { outline: 2px solid #db9c55; outline-offset: -2px; }
 .la-view-controls > .la-map-controls { padding: 0; }
 .la-inline-content { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
 .la-inline-content > * { flex-shrink: 0; }
-.la-view-controls > [hidden], .la-browser > [hidden] { display: none; }
+.la-settings-menu { display: grid; gap: 8px; min-width: 0; }
+.la-settings-trigger { align-self: flex-end; }
+.la-view-controls > [hidden], .la-browser[hidden], .la-browser > [hidden], .la-settings-menu[hidden] { display: none; }
 
 /* ── Header ── */
 .la-header {
@@ -1585,7 +1587,7 @@ var STYLES = `
 .la-card-head {
   display: flex; align-items: center; flex-wrap: wrap; gap: 0.4em 0.55em;
   padding: 0.65em 0.8em;
-  min-height: 2.75em;
+  min-height: 3em;
   cursor: pointer;
   transition: background 80ms;
 }
@@ -2069,7 +2071,10 @@ function setup(ctx) {
   const cancelBtn = el2("button", "la-btn la-btn-danger", "Cancel");
   cancelBtn.hidden = true;
   const settingsBtn = el2("button", "la-btn", "Settings");
-  actions.append(analyzeBtn, rebuildBtn, cancelBtn, settingsBtn);
+  settingsBtn.type = "button";
+  actions.append(analyzeBtn, rebuildBtn, cancelBtn);
+  if (!messageMount)
+    actions.append(settingsBtn);
   header.append(titleGroup, actions);
   const settingsBox = el2("div", "la-settings");
   settingsBox.hidden = true;
@@ -2216,7 +2221,18 @@ function setup(ctx) {
     viewControls.append(navigation, mapControls);
     root.append(viewControls, content);
   }
-  content.append(header, settingsBox, errorBanner, staleBanner, thinkingBox, browser);
+  const settingsMenu = el2("section", "la-settings-menu");
+  if (messageMount) {
+    settingsMenu.setAttribute("aria-label", "LumiAtlas settings");
+    settingsBtn.setAttribute("aria-label", "Atlas settings");
+    settingsBtn.classList.add("la-settings-trigger");
+    viewControls.prepend(settingsBtn);
+    settingsMenu.append(header, settingsBox);
+    content.append(settingsMenu);
+  } else {
+    content.append(header, settingsBox);
+  }
+  content.append(errorBanner, staleBanner, thinkingBox, browser);
   let inline;
   const summary = el2("summary", undefined, "LumiAtlas");
   if (messageMount) {
@@ -2663,7 +2679,13 @@ ${tile.summary}` : ""}`;
     rebuildBtn.disabled = !hasChat || !hasConn || state.busy;
     cancelBtn.hidden = !state.busy;
     settingsBtn.classList.toggle("la-btn-active", state.settingsOpen);
-    settingsBox.hidden = !state.settingsOpen;
+    settingsBtn.setAttribute("aria-expanded", String(state.settingsOpen));
+    settingsBox.hidden = !messageMount && !state.settingsOpen;
+    if (messageMount) {
+      settingsMenu.hidden = !state.settingsOpen;
+      browser.hidden = state.settingsOpen;
+      settingsBtn.textContent = state.settingsOpen ? "Close Settings" : "⚙ Settings";
+    }
     connSelect.replaceChildren();
     const blank = el2("option", undefined, state.connections.length ? "— Select a connection —" : "No connections available");
     blank.value = "";
@@ -2758,7 +2780,7 @@ ${state.stream.outputTail}`;
       const active = selectedView === "states" ? state.stateSection : selectedView;
       for (const [id, button] of viewButtons)
         button.setAttribute("aria-pressed", String(id === active));
-      mapControls.hidden = selectedView !== "map";
+      mapControls.hidden = state.settingsOpen || selectedView !== "map";
       for (const [key, panel] of Object.entries(views))
         panel.hidden = key !== selectedView;
     }
@@ -2781,6 +2803,8 @@ ${state.stream.outputTail}`;
   };
   on(settingsBtn, "click", () => {
     state.settingsOpen = !state.settingsOpen;
+    if (messageMount)
+      content.scrollTop = 0;
     renderAll();
   });
   on(connSelect, "change", () => {
@@ -2827,6 +2851,7 @@ ${state.stream.outputTail}`;
   });
   for (const [id, button] of viewButtons) {
     on(button, "click", () => {
+      state.settingsOpen = false;
       if (id === "map" || id === "ledger")
         selectedView = id;
       else {
@@ -2969,7 +2994,7 @@ ${state.stream.outputTail}`;
         state.stream = null;
       state.statusMessage = msg.statusMessage;
       state.error = msg.error;
-      if (!msg.config.connectionId)
+      if (!messageMount && !msg.config.connectionId)
         state.settingsOpen = true;
       const layer = currentLayer();
       const validFloors = layer ? getFloors(layer) : [];
@@ -3036,6 +3061,7 @@ ${state.stream.outputTail}`;
     const nextId = payload && typeof payload === "object" && typeof payload.chatId === "string" ? payload.chatId : null;
     if (inline && state.activeChatId !== nextId) {
       inline.open = false;
+      state.settingsOpen = false;
       detachMessagePanel();
     }
     state.activeChatId = nextId;

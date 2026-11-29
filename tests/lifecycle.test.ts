@@ -305,7 +305,19 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(panel.open).toBe(false)
     panel.querySelector('summary')!.click()
     expect(panel.open).toBe(true)
-    expect(panel.textContent).toContain('Analyze')
+    const settings = panel.querySelector<HTMLButtonElement>('button[aria-label="Atlas settings"]')!
+    const menu = panel.querySelector<HTMLElement>('[aria-label="LumiAtlas settings"]')!
+    expect(menu.hidden).toBe(true)
+    settings.click()
+    expect(settings.getAttribute('aria-expanded')).toBe('true')
+    expect(menu.hidden).toBe(false)
+    expect(menu.textContent).toContain('Analyze')
+    expect(menu.textContent).toContain('Rebuild')
+    expect(menu.textContent).toContain('Background Model')
+    expect(panel.querySelector<HTMLElement>('.la-browser')?.hidden).toBe(true)
+    settings.click()
+    expect(menu.hidden).toBe(true)
+    expect(panel.querySelector<HTMLElement>('.la-browser')?.hidden).toBe(false)
     const nav = panel.querySelector('[aria-label="Atlas sections"]')!
     const pick = (id: string) => nav.querySelector<HTMLButtonElement>(`button[data-view="${id}"]`)!
     const panels = Array.from(panel.querySelectorAll<HTMLElement>('.la-browser > .la-section'))
