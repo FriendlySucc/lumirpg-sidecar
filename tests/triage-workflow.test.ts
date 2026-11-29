@@ -197,6 +197,25 @@ test('a trailing player action cannot cause manual Analyze to reuse the old repl
   expect(h.writes).toHaveLength(0)
 })
 
+test('explicit Rebuild can recover from broken legacy transcript XML without editing the chat', async()=>{
+  const reply = 'Rain stops. <internal_states><state:world><time>Dusk</date></state:world></internal_states>'
+  const rows = [msg('u1','user','I look outside.'),msg('a1','assistant',reply)]
+  const h = await harness(rows,{})
+  const blocked = await h.run()
+  expect(blocked.status).toBe('error')
+  expect(blocked.message).toMatch(/legacy.*Mismatched XML tag.*Use Rebuild/i)
+  expect(h.requests).toHaveLength(0)
+  expect(h.writes).toHaveLength(0)
+  h.result.next = {statePatch:{world:{fields:{time:'Dusk'}}},mapPatch:{}}
+  const recovered = await h.run('rebuild')
+  expect(recovered.status).toBe('ready')
+  expect(h.requests).toHaveLength(1)
+  expect(h.requests[0].messages[1].content).toContain('Rain stops.')
+  expect(h.requests[0].messages[1].content).not.toContain('</date>')
+  expect(recovered.internalState.sections.world).toContain('<time>Dusk</time>')
+  expect(rows[1].content).toBe(reply)
+})
+
 test('a malformed new-format record never falls back to its old checkpoint', async()=>{
   const h = await harness([...old,msg('a2','assistant','Go on.')],{[legacyKey]:legacy(),[jsonKey]:{schema:2,state:{chatId:chat}}})
   expect((await h.run()).status).toBe('error')

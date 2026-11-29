@@ -3015,8 +3015,16 @@ async function runAnalysis(rt, mode, trigger, origin, expected) {
     const baseMap = mode === "rebuild" ? emptyAtlasState(rt.chatId) : record.state;
     let seedState = mode === "rebuild" ? undefined : record.internalState;
     if (!seedState) {
-      const migrated = migrateLastInternalState(promptMessages(sources, false));
-      seedState = Object.keys(migrated.sections).length || migrated.ledger ? migrated : blankInternalState();
+      try {
+        const migrated = migrateLastInternalState(promptMessages(sources, false));
+        seedState = Object.keys(migrated.sections).length || migrated.ledger ? migrated : blankInternalState();
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (mode !== "rebuild")
+          throw new Error(`Could not import legacy transcript state (${reason}). Use Rebuild to regenerate it from the story.`);
+        spindle.log.warn(`LumiAtlas: Rebuild skipped malformed legacy transcript state (${reason}).`);
+        seedState = blankInternalState();
+      }
     }
     const background = heavy ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined) : null;
     if (myEpoch !== rt.epoch || !expected && rt.generation)
