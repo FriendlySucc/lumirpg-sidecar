@@ -1491,12 +1491,33 @@ var STYLES = `
 }
 .la-root * { box-sizing: border-box; }
 .la-inline { min-width: 0; max-width: 100%; white-space: normal; margin: 0.5em 0 0.75em; border: 1px solid #3a332a; border-radius: 8px; background: #0f0d0b; color: #e8e4df; font: inherit; }
-.la-quick { display: grid; gap: .35em; padding: .55em .8em; background: #191715; border: 1px solid #44382b; border-radius: 8px; color: #e8ded0; font: .95em/1.45 var(--lumiverse-font-family, system-ui, sans-serif); }
-.la-quick[hidden], .la-quick-actions > [hidden], .la-section-grid[hidden] { display: none; }
-.la-quick-actions { display: flex; flex-wrap: wrap; gap: .35em; }
-.la-quick-actions button { min-height: 2.4em; }
-.la-quick-line { overflow-wrap: anywhere; }
-.la-quick-recap { color: #c9d9b5; }
+.la-quick { display: grid; gap: .65em; padding: .8em; background: radial-gradient(ellipse at top left,#303229,#161916 62%); border: 1px solid #7a6244; border-radius: 12px; box-shadow: inset 0 0 0 3px #1a1d19; color: #f4e9d6; font: calc(14px * var(--lumiverse-font-scale, 1))/1.45 var(--lumiverse-font-family, system-ui, sans-serif); text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.la-quick *, .la-quick { box-sizing: border-box; }
+.la-quick[hidden], .la-quick [hidden], .la-section-grid[hidden] { display: none; }
+.la-hud-header { display: flex; align-items: center; gap: .75em; padding-bottom: .55em; border-bottom: 1px solid #6b583e; }
+.la-hud-crest { display: grid; place-items: center; flex: none; width: 2.85em; aspect-ratio: 1; border: 1px solid #b6955f; border-radius: 11px; background: linear-gradient(145deg,#635033,#28271c); color: #fff0c7; font: 700 1.2em Georgia, serif; }
+.la-hud-identity { min-width: 0; }
+.la-hud-identity strong { display: block; color: #ffedca; font: 700 1.33em/1.25 Georgia, serif; }
+.la-hud-label { display: block; font-size: .86em; letter-spacing: .075em; text-transform: uppercase; color: #d8bc8d; }
+.la-hud-panels { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 11em),1fr)); gap: .5em; }
+.la-hud-panel { min-width: 0; padding: .55em .65em; border: 1px solid #4c4f3d; border-radius: 8px; background: #1b201b; }
+.la-hud-panel strong { display: block; color: #e6e8cb; }
+.la-hud-world-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 8em),1fr)); gap: .35em; margin: .4em 0 0; }
+.la-hud-world-fields > div { min-width: 0; padding: .3em .5em; border-radius: 5px; background: #252d25; }
+.la-hud-world-fields dd { margin: 0; color: #f0ebd7; }
+.la-hud-world-fields > [data-world="loc"] { grid-column: 1 / -1; }
+.la-hud-minimap { display: block; width: 100%; margin-top: .4em; padding: .25em; border: 1px solid #5a624d; border-radius: 6px; background: #161e1c; color: #d7e3cd; cursor: pointer; }
+.la-hud-minimap svg { display: block; width: 100%; height: 4.8em; }
+.la-quick-actions { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,6.5em),1fr)); gap: .35em; }
+.la-quick-actions button { min-height: 3.1em; display: grid; place-content: center; gap: .1em; background: #282c23; border-color: #60543c; }
+.la-quick-actions button[aria-expanded="true"] { background: #463720; color: #fff0c7; border-color: #e0b975; }
+.la-hud-action-icon { font-size: 1.2em; line-height: 1.15; }
+.la-quick-recap { color: #d6e5c8; }
+.la-hud-turn-log { margin: .25em 0 0; padding-inline-start: 1.25em; max-height: 6em; overflow-y: auto; }
+.la-hud-resources { display: grid; gap: .35em; margin-top: .45em; }
+.la-hud-resource { display: grid; gap: .1em; }
+.la-hud-resource meter { width: 100%; accent-color: #dc8076; }
+.la-quick button:focus-visible { outline: 2px solid #f0cc8e; outline-offset: 2px; }
 .la-health-body { padding: .7em; white-space: pre-wrap; overflow-wrap: anywhere; }
 .la-inline > summary { cursor: pointer; padding: 0.65em 0.85em; font-weight: 700; overflow-wrap: anywhere; }
 .la-inline > summary:focus-visible { outline: 2px solid #c4973c; outline-offset: -2px; }
@@ -2368,20 +2389,95 @@ function setup(ctx) {
   const summary = el2("summary", undefined, "LumiAtlas");
   const quick = el2("section", "la-quick");
   quick.setAttribute("aria-label", "Atlas quick status");
-  const quickStatus = el2("div", "la-quick-line");
+  const hudHead = el2("div", "la-hud-header");
+  const hudCrest = el2("span", "la-hud-crest", "✧");
+  hudCrest.setAttribute("aria-hidden", "true");
+  const hudIdentity = el2("div", "la-hud-identity");
+  const hudName = el2("strong", undefined, "Character Status");
+  const hudSync = el2("span", "la-hud-label");
+  hudIdentity.append(hudName, hudSync);
+  hudHead.append(hudCrest, hudIdentity);
+  const hudPanels = el2("div", "la-hud-panels");
+  const hudHealth = el2("div", "la-hud-panel");
+  const hudCondition = el2("strong", "la-hud-condition");
+  const hudResources = el2("div", "la-hud-resources");
+  hudHealth.append(el2("span", "la-hud-label", "Condition"), hudCondition, hudResources);
+  const hudLocation = el2("section", "la-hud-panel");
+  hudLocation.setAttribute("aria-label", "World status");
+  const hudWorld = el2("dl", "la-hud-world-fields");
+  const worldFields = [
+    ["loc", "Location"],
+    ["time", "Time"],
+    ["date", "Date"],
+    ["ct", "Turn"],
+    ["weather", "Weather"],
+    ["room", "Scene"],
+    ["user_pos", "Position"],
+    ["pacing", "Pacing"],
+    ["audio", "Ambience"],
+    ["entries", "Entrances"],
+    ["obstacles", "Obstacles"]
+  ];
+  const hudWorldValues = worldFields.map(([tag, label]) => {
+    const row = el2("div");
+    row.dataset.world = tag;
+    const value = el2("dd");
+    row.append(el2("dt", "la-hud-label", label), value);
+    hudWorld.append(row);
+    return { tag, row, value };
+  });
+  const hudMap = el2("button", "la-hud-minimap");
+  hudMap.type = "button";
+  hudMap.setAttribute("aria-label", "Open local map");
+  hudLocation.append(el2("strong", undefined, "World Status"), hudWorld, hudMap);
+  hudPanels.append(hudHealth, hudLocation);
+  let hudMapLayer;
+  function renderHudMap(layer) {
+    if (hudMapLayer === layer)
+      return;
+    hudMapLayer = layer;
+    hudMap.replaceChildren();
+    const tiles = layer ? getVisibleTiles(layer, layer.activeFloor) : [];
+    hudMap.hidden = !tiles.length;
+    if (!tiles.length)
+      return;
+    const { x, y, w, h } = computeViewBox(tiles, 3);
+    const preview = svgEl("svg", { viewBox: `${x} ${y} ${w} ${h}`, "aria-hidden": "true" });
+    for (const tile of tiles) {
+      const current = tile.id === layer?.currentTileId;
+      preview.append(svgEl("rect", {
+        x: tile.x,
+        y: tile.y,
+        width: tile.w,
+        height: tile.h,
+        rx: 0.8,
+        fill: current ? "#c9ad70" : "#455b50",
+        stroke: current ? "#fff1b2" : "#81968a",
+        "stroke-width": current ? 0.9 : 0.45
+      }));
+    }
+    hudMap.append(preview);
+  }
   const quickRecap = el2("div", "la-quick-line la-quick-recap");
   quickRecap.setAttribute("role", "status");
+  const hudLog = el2("div", "la-hud-panel");
+  hudLog.append(el2("span", "la-hud-label", "Last turn"), quickRecap);
   const quickActions = el2("div", "la-quick-actions");
   const quickButtons = new Map;
   for (const [id, label] of [["map", "\uD83D\uDDFA Map"], ["inv", "\uD83C\uDF92 Inventory"], ["health", "♥ Health"], ["ledger", "\uD83D\uDCD2 Ledger"], ["full", "Full Atlas"]]) {
-    const button = el2("button", "la-btn", label);
+    const button = el2("button", "la-btn");
+    const [icon, ...words] = label.split(" ");
+    const glyph = el2("span", "la-hud-action-icon", id === "full" ? "☰" : icon);
+    glyph.setAttribute("aria-hidden", "true");
+    button.append(glyph, el2("span", undefined, id === "full" ? label : words.join(" ")));
     button.type = "button";
     button.dataset.quick = id;
     if (id !== "ledger")
       quickActions.append(button);
     quickButtons.set(id, button);
   }
-  quick.append(quickStatus, quickRecap, quickActions);
+  hudMap.hidden = true;
+  quick.append(hudHead, hudPanels, hudLog, quickActions);
   if (messageMount) {
     inline = el2("details", "la-inline");
     inline.append(summary, root);
@@ -2813,18 +2909,32 @@ ${tile.summary}` : ""}`;
       ledgerBody.append(el2("div", "la-ledger-empty", "No revealed Ledger available."));
     }
   }
-  function savedCondition() {
-    const raw = state.internalState?.sections.inv;
+  function readSavedFields(sectionName) {
+    const fields = new Map;
+    const raw = state.internalState?.sections[sectionName];
     if (!raw || /<!\s*(?:DOCTYPE|ENTITY)/i.test(raw))
-      return "";
+      return fields;
     const parsed = new window.DOMParser().parseFromString(`<root xmlns:state="urn:lumi-atlas:state">${raw}</root>`, "application/xml");
-    if (parsed.querySelector("parsererror"))
-      return "";
+    if (parsed.querySelector("parsererror") || parsed.documentElement.children.length !== 1)
+      return fields;
     const section = parsed.documentElement.firstElementChild;
-    if (section?.tagName !== "state:inv")
-      return "";
-    const fields = Array.from(section.children).filter((node) => node.tagName === "status");
-    return fields.length === 1 && !fields[0].children.length ? (fields[0].textContent ?? "").replace(/\u2800/g, " ").trim() : "";
+    if (section?.tagName !== `state:${sectionName}`)
+      return fields;
+    const seen = new Set;
+    for (const node of Array.from(section.children)) {
+      if (seen.has(node.tagName))
+        fields.delete(node.tagName);
+      else if (!node.children.length)
+        fields.set(node.tagName, (node.textContent ?? "").replace(/\u2800/g, " ").trim());
+      seen.add(node.tagName);
+    }
+    return fields;
+  }
+  function updateQuickIndicators() {
+    const active = !quickMode ? "full" : selectedView === "states" ? state.stateSection : selectedView;
+    for (const [id, button] of quickButtons)
+      button.setAttribute("aria-expanded", String(Boolean(inline?.open) && id === active));
+    hudMap.setAttribute("aria-expanded", String(Boolean(inline?.open) && selectedView === "map"));
   }
   function renderAll() {
     if (state.destroyed)
@@ -2846,13 +2956,50 @@ ${tile.summary}` : ""}`;
         fullLedgerButton.hidden = !ledgerAvailable;
       navigation.hidden = quickMode;
       settingsBtn.hidden = quickMode;
-      const condition = savedCondition();
+      const condition = readSavedFields("inv").get("status") || "";
+      const world = readSavedFields("world");
       const local = state.atlas?.maps.local;
       const place = local?.tiles.find((tile) => tile.id === local.currentTileId)?.name || state.atlas?.currentLocation;
-      quickStatus.textContent = [place && place !== "Unknown" ? place : "Atlas", condition ? `Health: ${cleanText(condition, 95)}` : "Health: not recorded"].join(" · ");
+      const player = local?.tiles.find((tile) => tile.id === local.currentTileId)?.pins.find((pin) => pin.isPlayer) ?? local?.tiles.flatMap((tile) => tile.pins).find((pin) => pin.isPlayer);
+      hudName.textContent = player?.name || "Character Status";
+      hudCrest.textContent = player?.name ? Array.from(player.name)[0]?.toUpperCase() || "✧" : "✧";
+      hudSync.textContent = state.atlas?.stale ? "Needs reconciliation" : state.busy ? "Updating" : state.error ? "Update failed" : state.atlas?.analyzedMessageId ? "Atlas synced" : "Awaiting analysis";
+      for (const { tag, row, value } of hudWorldValues) {
+        const recorded = world.get(tag);
+        const text = recorded || (tag === "loc" && place !== "Unknown" ? place : "");
+        row.hidden = !text && !["loc", "time", "date", "ct"].includes(tag);
+        value.textContent = text || "Not recorded";
+      }
+      hudCondition.textContent = condition ? cleanText(condition, 140) : "Not recorded";
+      hudResources.replaceChildren();
+      for (const [key, label] of [["HP", "Health"], ["MP", "Mana"], ["Stamina", "Stamina"]]) {
+        const match = condition.match(new RegExp(`(?:^|[,;])\\s*${key}\\s*:\\s*(\\d+)\\s*/\\s*(\\d+)\\s*(?=$|[,;])`, "i"));
+        if (!match)
+          continue;
+        const value = Number(match[1]), max = Number(match[2]);
+        if (!Number.isSafeInteger(max) || max <= 0 || value > max)
+          continue;
+        const row = el2("div", "la-hud-resource");
+        const meter = el2("meter");
+        meter.setAttribute("min", "0");
+        meter.setAttribute("max", String(max));
+        meter.setAttribute("value", String(value));
+        meter.setAttribute("aria-label", label);
+        row.append(el2("span", undefined, `${label} ${value} / ${max}`), meter);
+        hudResources.append(row);
+      }
+      hudResources.hidden = !hudResources.childElementCount;
+      renderHudMap(local);
       const changes = state.atlas?.lastTurnChanges;
-      quickRecap.textContent = state.atlas?.stale ? "Atlas needs reconciliation" : state.error ? "Atlas update failed" : state.busy ? "Checking the latest reply…" : Array.isArray(changes) ? changes.length ? changes.slice(0, 3).join(" · ") : "No tracked changes last turn" : "";
-      quickRecap.hidden = !quickRecap.textContent;
+      const notice = state.atlas?.stale ? "Atlas needs reconciliation" : state.error ? "Atlas update failed" : state.busy ? "Checking the latest reply…" : null;
+      if (!notice && changes?.length) {
+        const log = el2("ul", "la-hud-turn-log");
+        for (const change of changes)
+          log.append(el2("li", undefined, change));
+        quickRecap.replaceChildren(log);
+      } else
+        quickRecap.textContent = notice ?? (changes ? "No tracked changes" : "No turn recap yet");
+      updateQuickIndicators();
       if (selectedView === "health")
         healthBody.textContent = condition || "No conditions recorded. HP is not currently tracked.";
       quick.hidden = !state.activeChatId;
@@ -3045,6 +3192,8 @@ ${state.stream.outputTail}`;
         renderAll();
       }
     });
+    on(hudMap, "click", () => quickButtons.get("map")?.click());
+    on(disclosure, "toggle", updateQuickIndicators);
     for (const [id, button] of quickButtons)
       on(button, "click", () => {
         const current = selectedView === "states" ? state.stateSection : selectedView;

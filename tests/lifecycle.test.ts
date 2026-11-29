@@ -346,10 +346,24 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(pick('ledger').hidden).toBe(true)
     host.emitBackend({ type: 'status', chatId: 'chat_abc', status: 'ready', message: 'Ready',
       state: { ...makeSampleState('chat_abc'), lastTurnChanges: ['Position: Beside the bench'] },
-      internalState: { sections: { inv: '<state:inv><status>Bruised ribs</status></state:inv>' },
+      internalState: { sections: {
+        inv: '<state:inv><status>Bruised ribs; HP: 18/24</status></state:inv>',
+        world: '<state:world><loc>East Bridge &amp; Market</loc><time>21:15</time><date>17 November</date><ct>28</ct><weather>Light rain</weather><room>Gatehouse</room><user_pos>By the gate</user_pos><pacing>Downtime</pacing></state:world>',
+      },
         ledger: '<details class="ldg-source"><activation>REVEALED</activation><stat>Level 2</stat></details>' } })
     expect(hud.textContent).toContain('Position: Beside the bench')
-    expect(hud.textContent).toContain('Bruised ribs')
+    expect(hud.querySelector('.la-hud-identity')?.textContent).toContain('Kris')
+    expect(hud.querySelector('.la-hud-condition')?.textContent).toContain('Bruised ribs')
+    const worldPanel = hud.querySelector('[aria-label="World status"]')!
+    expect(worldPanel.querySelector('[data-world="loc"] dd')?.textContent).toBe('East Bridge & Market')
+    for (const [key, value] of Object.entries({time: '21:15', date: '17 November', ct: '28', weather: 'Light rain', room: 'Gatehouse', user_pos: 'By the gate', pacing: 'Downtime'})) {
+      expect(worldPanel.querySelector(`[data-world="${key}"] dd`)?.textContent).toBe(value)
+    }
+    const hp = hud.querySelector('meter[aria-label="Health"]')
+    expect(hp?.getAttribute('value')).toBe('18')
+    expect(hp?.getAttribute('max')).toBe('24')
+    expect(hud.querySelector('.la-hud-minimap svg rect')).not.toBeNull()
+    expect(hud.querySelector('.la-hud-turn-log li')?.textContent).toBe('Position: Beside the bench')
     expect(pick('ledger').hidden).toBe(false)
     hud.querySelector<HTMLButtonElement>('[data-quick="ledger"]')!.click()
     expect(panels.map(p => p.hidden)).toEqual([true, true, false, true])
