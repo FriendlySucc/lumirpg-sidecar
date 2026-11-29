@@ -107,7 +107,7 @@ describe('native Vexa GFX state renderers', () => {
     expect(expanded.textContent).toContain('See you tomorrow, Kris.')
   })
 
-  test('Inventory and Notebook render full untruncated text flat without chevrons', () => {
+  test('Inventory slots inspect full item details while Notebook stays flat', () => {
     const longInv = `<state:inv>
       <inv>41⠀eddies,⠀scratched⠀agent⠀(contacts:⠀Jessie,⠀Roman⠀Carax⠀#774-092-118),⠀canvas⠀tote⠀(containing⠀waxed⠀canvas⠀tool⠀wrap:⠀40W⠀reconditioned⠀Japanese⠀soldering⠀iron,⠀micro-bit⠀cassette),⠀Apt⠀3C⠀keycard</inv>
       <titles>Rancho⠀Coronado⠀New⠀Tenant,⠀Kabuki⠀Scrounger</titles>
@@ -122,8 +122,23 @@ describe('native Vexa GFX state renderers', () => {
     expect(invEl.querySelector('.la-inv-currency')?.textContent).toContain('41 eddies')
     const itemMains = Array.from(invEl.querySelectorAll('.la-inv-item-main')).map((n) => n.textContent)
     expect(itemMains).toEqual(['Apt 3C keycard', 'canvas tote', 'scratched agent'])
-    expect(invEl.querySelectorAll('.la-inv-sublist li').length).toBe(4)
-    expect(invEl.textContent).toContain('micro-bit cassette')
+    const slots = Array.from(invEl.querySelectorAll<HTMLButtonElement>('.la-inv-item'))
+    expect(slots).toHaveLength(3)
+    expect(invEl.querySelectorAll('.la-inv-sublist li')).toHaveLength(0)
+    slots[1].click()
+    expect(slots[1].getAttribute('aria-pressed')).toBe('true')
+    expect(slots[0].getAttribute('aria-pressed')).toBe('false')
+    expect(invEl.querySelector('.la-inv-inspector')?.textContent).toContain('micro-bit cassette')
+    expect(invEl.querySelectorAll('.la-inv-sublist li')).toHaveLength(2)
+    slots[2].click()
+    expect(invEl.querySelector('.la-inv-inspector')?.textContent).toContain('Roman Carax')
+    expect(invEl.textContent).not.toContain('micro-bit cassette')
+
+    const stacked = render('inv', '<state:inv><inv>Health Potion ×2</inv></state:inv>')
+    expect(stacked.querySelector('.la-inv-quantity')?.textContent).toBe('×2')
+    const wallet = render('inv', '<state:inv><inv>15 gold</inv></state:inv>')
+    expect(wallet.querySelector('.la-inv-currency')?.textContent).toContain('15 gold')
+    expect(wallet.querySelector('.la-inv-item')).toBeNull()
     expect(invEl.querySelectorAll('.la-inv-chip').length).toBe(4)
 
     const nbRaw = `<state:notebook>

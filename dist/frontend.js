@@ -1148,7 +1148,24 @@ function parseItemEntry(raw) {
   }
   return { main, detail: inner, subItems: [] };
 }
-function renderInventory(root, container) {
+function itemGlyph(name, container) {
+  if (container || /\b(?:tote|bag|pack|pouch|case|chest|backpack)\b/i.test(name))
+    return "\uD83C\uDF92";
+  if (/\b(?:keycard|key|pass|badge)\b/i.test(name))
+    return "\uD83D\uDD11";
+  if (/\b(?:potion|elixir|tonic|vial|medicine|medkit)\b/i.test(name))
+    return "\uD83E\uDDEA";
+  if (/\b(?:sword|dagger|bow|blade|pistol|rifle)\b/i.test(name))
+    return "⚔️";
+  if (/\b(?:armor|armour|shield|cloak|helmet|boots)\b/i.test(name))
+    return "\uD83D\uDEE1️";
+  if (/\b(?:phone|agent|radio|scanner|terminal)\b/i.test(name))
+    return "\uD83D\uDCDF";
+  if (/\b(?:book|letter|scroll|journal)\b/i.test(name))
+    return "\uD83D\uDCDC";
+  return "\uD83D\uDCE6";
+}
+function renderInventory(root, container, selection) {
   const slots = [
     ["inv", "\uD83C\uDF92", "ITEMS"],
     ["titles", "\uD83C\uDFF7️", "TRAITS"],
@@ -1163,51 +1180,82 @@ function renderInventory(root, container) {
     const box = el("div", "la-flat-panel");
     box.append(el("div", "la-flat-badge", `${icon} ${label}`));
     const entries = splitTopLevel(val);
-    if (tag === "inv" && entries.length > 1) {
-      const currency = [];
-      const containers = [];
-      const regular = [];
-      for (const entry of entries) {
-        if (CURRENCY_RE.test(entry)) {
-          currency.push(entry);
-        } else {
-          const parsed = parseItemEntry(entry);
-          if (parsed.subItems.length > 0 || parsed.detail)
-            containers.push(parsed);
-          else
-            regular.push(parsed);
-        }
+    if (tag === "inv") {
+      if (!entries.length) {
+        box.append(el("div", "la-flat-text", val));
+        container.append(box);
+        continue;
       }
+      const currency = entries.filter((entry) => CURRENCY_RE.test(entry));
+      const items = entries.filter((entry) => !CURRENCY_RE.test(entry)).map(parseItemEntry);
+      items.sort((a, b) => Number(Boolean(a.detail)) - Number(Boolean(b.detail)) || a.main.localeCompare(b.main));
       if (currency.length) {
-        const curRow = el("div", "la-inv-currency-row");
-        for (const c of currency)
-          curRow.append(el("span", "la-inv-currency", `\uD83D\uDCB0 ${c}`));
-        box.append(curRow);
+        const wallet = el("div", "la-inv-currency-row");
+        wallet.append(el("strong", "la-inv-wallet-label", "Wallet"));
+        for (const entry of currency)
+          wallet.append(el("span", "la-inv-currency", `\uD83D\uDCB0 ${entry}`));
+        box.append(wallet);
       }
-      const list = el("div", "la-inv-list");
-      const sortedRegular = [...regular].sort((a, b) => a.main.localeCompare(b.main));
-      const sortedContainers = [...containers].sort((a, b) => a.main.localeCompare(b.main));
-      for (const item of [...sortedRegular, ...sortedContainers]) {
-        const row = el("div", "la-inv-item");
-        row.append(el("div", "la-inv-item-main", item.main));
-        if (item.detail)
-          row.append(el("div", "la-inv-item-detail", item.detail));
-        if (item.subItems.length) {
-          const ul = el("ul", "la-inv-sublist");
-          for (const s of item.subItems)
-            ul.append(el("li", undefined, s));
-          row.append(ul);
+      if (items.length) {
+        const grid = el("div", "la-inv-grid");
+        grid.setAttribute("role", "group");
+        grid.setAttribute("aria-label", "Backpack slots");
+        const inspector = el("div", "la-inv-inspector");
+        inspector.setAttribute("role", "region");
+        inspector.setAttribute("aria-label", "Item details");
+        let active;
+        const occurrences = new Map;
+        for (const item of items) {
+          const count = occurrences.get(item.main) ?? 0;
+          occurrences.set(item.main, count + 1);
+          const key = `inventory-slot:${JSON.stringify([item.main, count])}`;
+          const stack = item.main.match(/^(.+?)\s+[×x]([1-9]\d*)$/i);
+          const name = stack?.[1] ?? item.main;
+          const slot = el("button", "la-inv-item");
+          slot.type = "button";
+          slot.setAttribute("aria-pressed", "false");
+          if (stack)
+            slot.setAttribute("aria-label", item.main);
+          const glyph = el("span", "la-inv-glyph", itemGlyph(name, item.subItems.length > 0));
+          glyph.setAttribute("aria-hidden", "true");
+          slot.append(glyph, el("span", "la-inv-item-main", name));
+          if (stack)
+            slot.append(el("span", "la-inv-quantity", `×${stack[2]}`));
+          const inspect = () => {
+            active?.setAttribute("aria-pressed", "false");
+            slot.setAttribute("aria-pressed", "true");
+            active = slot;
+            inspector.replaceChildren(el("strong", "la-inv-inspector-title", item.main));
+            if (item.detail)
+              inspector.append(el("div", "la-inv-item-detail", item.detail));
+            if (item.subItems.length) {
+              const list = el("ul", "la-inv-sublist");
+              for (const entry of item.subItems)
+                list.append(el("li", undefined, entry));
+              inspector.append(list);
+            } else if (!item.detail)
+              inspector.append(el("div", "la-inv-item-detail", "No additional details recorded."));
+          };
+          slot.addEventListener("click", () => {
+            for (const current of selection)
+              if (current.startsWith("inventory-slot:"))
+                selection.delete(current);
+            selection.add(key);
+            inspect();
+          });
+          if (selection.has(key))
+            inspect();
+          grid.append(slot);
         }
-        list.append(row);
+        if (!active)
+          inspector.append(el("div", "la-inv-item-detail", "Select an item to inspect it."));
+        box.append(grid, inspector);
       }
-      box.append(list);
-    } else if ((tag === "titles" || tag === "status") && entries.length > 1) {
+    } else {
       const chips = el("div", "la-inv-chips");
-      for (const entry of entries)
+      for (const entry of entries.length ? entries : [val])
         chips.append(el("span", "la-inv-chip", entry));
       box.append(chips);
-    } else {
-      box.append(el("div", "la-flat-text", val));
     }
     container.append(box);
   }
@@ -1386,7 +1434,7 @@ function renderStateSection(opts) {
       handled = renderLeads(root, container);
       break;
     case "inv":
-      handled = renderInventory(root, container);
+      handled = renderInventory(root, container, expandedCards);
       break;
     case "story_notes":
       handled = renderStoryNotes(root, container);
@@ -1693,13 +1741,22 @@ var STYLES = `
   background: rgba(196,151,60,0.14); border: 1px solid #c4973c;
   font-size: 1em; font-weight: 700; color: #f0cf80;
 }
-.la-inv-list { display: flex; flex-direction: column; gap: 0.32em; }
+.la-inv-wallet-label { align-self: center; color: #f0cf80; }
+.la-inv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 8em), 1fr)); gap: 0.55em; }
 .la-inv-item {
-  padding: 0.38em 0.55em; border-radius: 5px;
-  background: var(--la-state-surface, #14110e); border: 1px solid var(--la-state-line, #28221c);
-  display: flex; flex-direction: column; gap: 0.2em;
+  padding: 0.6em; border-radius: 9px; min-width: 0; min-height: 5.4em;
+  background: linear-gradient(150deg, #273029, #181b17); border: 1px solid #4b594d;
+  font: inherit; color: #ece5da; cursor: pointer;
+  display: flex; flex-wrap: wrap; align-content: start; align-items: center; justify-content: space-between; gap: 0.25em;
 }
-.la-inv-item-main { font-size: 1em; font-weight: 600; color: #ece5da; overflow-wrap: anywhere; }
+.la-inv-item:hover { border-color: #a9dca0; }
+.la-inv-item[aria-pressed='true'] { border-color: #c4eeac; background: #30422f; box-shadow: inset 0 0 0 1px #c4eeac; }
+.la-inv-item:focus-visible { outline: 2px solid #f0cf80; outline-offset: 2px; }
+.la-inv-glyph { font-size: 1.5em; line-height: 1.15; }
+.la-inv-quantity { font-variant-numeric: tabular-nums; color: #dbedbb; }
+.la-inv-item-main { flex-basis: 100%; font-weight: 600; text-align: start; overflow-wrap: anywhere; }
+.la-inv-inspector { margin-top: 0.45em; padding: 0.7em; border: 1px solid #4b594d; border-inline-start: 3px solid #a9dca0; border-radius: 8px; background: #191f19; }
+.la-inv-inspector-title { display: block; color: #d9ebbd; overflow-wrap: anywhere; }
 .la-inv-item-detail { font-size: 1em; color: #b6ada0; padding-left: 0.6em; border-left: 2px solid #3a3128; overflow-wrap: anywhere; line-height: 1.4; }
 .la-inv-sublist { margin: 0.15em 0 0; padding-left: 1.1em; display: flex; flex-direction: column; gap: 0.12em; font-size: 1em; color: #c4bcb0; }
 .la-inv-chips { display: flex; flex-wrap: wrap; gap: 0.35em; }
@@ -3101,6 +3158,8 @@ ${state.stream.outputTail}`;
       state.settingsOpen = false;
       detachMessagePanel();
     }
+    if (state.activeChatId !== nextId)
+      state.expandedCards.clear();
     state.activeChatId = nextId;
     state.atlas = null;
     state.internalState = null;

@@ -310,13 +310,22 @@ const STYLES = `
   background: rgba(196,151,60,0.14); border: 1px solid #c4973c;
   font-size: 1em; font-weight: 700; color: #f0cf80;
 }
-.la-inv-list { display: flex; flex-direction: column; gap: 0.32em; }
+.la-inv-wallet-label { align-self: center; color: #f0cf80; }
+.la-inv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 8em), 1fr)); gap: 0.55em; }
 .la-inv-item {
-  padding: 0.38em 0.55em; border-radius: 5px;
-  background: var(--la-state-surface, #14110e); border: 1px solid var(--la-state-line, #28221c);
-  display: flex; flex-direction: column; gap: 0.2em;
+  padding: 0.6em; border-radius: 9px; min-width: 0; min-height: 5.4em;
+  background: linear-gradient(150deg, #273029, #181b17); border: 1px solid #4b594d;
+  font: inherit; color: #ece5da; cursor: pointer;
+  display: flex; flex-wrap: wrap; align-content: start; align-items: center; justify-content: space-between; gap: 0.25em;
 }
-.la-inv-item-main { font-size: 1em; font-weight: 600; color: #ece5da; overflow-wrap: anywhere; }
+.la-inv-item:hover { border-color: #a9dca0; }
+.la-inv-item[aria-pressed='true'] { border-color: #c4eeac; background: #30422f; box-shadow: inset 0 0 0 1px #c4eeac; }
+.la-inv-item:focus-visible { outline: 2px solid #f0cf80; outline-offset: 2px; }
+.la-inv-glyph { font-size: 1.5em; line-height: 1.15; }
+.la-inv-quantity { font-variant-numeric: tabular-nums; color: #dbedbb; }
+.la-inv-item-main { flex-basis: 100%; font-weight: 600; text-align: start; overflow-wrap: anywhere; }
+.la-inv-inspector { margin-top: 0.45em; padding: 0.7em; border: 1px solid #4b594d; border-inline-start: 3px solid #a9dca0; border-radius: 8px; background: #191f19; }
+.la-inv-inspector-title { display: block; color: #d9ebbd; overflow-wrap: anywhere; }
 .la-inv-item-detail { font-size: 1em; color: #b6ada0; padding-left: 0.6em; border-left: 2px solid #3a3128; overflow-wrap: anywhere; line-height: 1.4; }
 .la-inv-sublist { margin: 0.15em 0 0; padding-left: 1.1em; display: flex; flex-direction: column; gap: 0.12em; font-size: 1em; color: #c4bcb0; }
 .la-inv-chips { display: flex; flex-wrap: wrap; gap: 0.35em; }
@@ -1760,6 +1769,7 @@ export function setup(ctx: SpindleFrontendContext) {
       state.settingsOpen = false
       detachMessagePanel()
     }
+    if (state.activeChatId !== nextId) state.expandedCards.clear()
     state.activeChatId = nextId
     state.atlas = null
     state.internalState = null
