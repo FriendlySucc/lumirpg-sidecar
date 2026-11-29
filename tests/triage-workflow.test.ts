@@ -69,6 +69,10 @@ test('a settled chat analyzes just the newest exchange against JSON; sparse save
   expect(data.atlas.state.world.user_pos).toBe('By the column')
   expect(data.atlas.maps.world.tiles).toEqual([])
   expect(req.messages[0].content).not.toContain('INITIALIZATION')
+  const instructions = req.messages[0].content as string
+  expect(instructions).toMatch(/1\. Extract outcomes[\s\S]+2\. Compare state[\s\S]+3\. Gate map work[\s\S]+4\. Validate and emit/)
+  expect(instructions).toContain('Do not inspect map tiles, pins, roads or coordinates')
+  expect(instructions).toContain('Pain: 30%')
   expect(req.reasoning).toEqual({source:'inherit'})
   expect(status.status).toBe('ready')
   expect(status.internalState.sections.world).toContain('<user_pos>Beside the bench</user_pos>')
@@ -103,6 +107,7 @@ test('Rebuild includes older visible transcript and background; the next Analyze
   expect(seeded.status).toBe('ready')
   const text = h.requests[0].messages.map((x:Bag)=>x.content).join('\n')
   for (const marker of ['OpeningMarker','LoreOnlyMarker','PersonaOnlyMarker','CardOnlyMarker','INITIALIZATION PASS']) expect(text).toContain(marker)
+  expect(text).toMatch(/1\. Establish current facts[\s\S]+2\. Seed state[\s\S]+3\. Build maps[\s\S]+4\. Validate and emit/)
   h.bgReads.length=0
   rows.push(msg('u3','user','We return three days later.'),msg('a3','assistant','The flooding has cut off the road. The courier made it to the port.'))
   h.result.next = {tier:'timeskip', statePatch:{world:{time:'Morning',weather:'Flooding'}, offscreen_agendas:{Courier:{loc:'Port',agenda:'Deliver the letter'}}}, mapPatch:{}}

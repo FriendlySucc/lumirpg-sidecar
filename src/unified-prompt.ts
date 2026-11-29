@@ -41,6 +41,12 @@ export function buildRebuildPrompt(
   return `Update the state and map from this story using ONE JSON object: {"statePatch": {}, "mapPatch": {}}.
 ${playerLine}${stateInitNote}Only include changes. DO NOT remove records, fields, prior memories, relationships or tiles merely because absent from the latest message. Never fabricate player knowledge, NPC private knowledge, ledger awakenings, rewards, or hidden locations. Keep distinguishable characters separate. Preserve established location coordinates, reciprocal connections, temporal pacing, current story continuity and exact entity identities. Draft suggested new map features only as such, not established narrative facts.
 
+Work in this order; do not output the checklist or reasoning:
+1. Establish current facts from the transcript first. Identify the player, latest location and time, who is present, and what is still true; use background as reference, not as a new event.
+2. Seed state before drawing maps. Record supported scene, people, relationships, plot, inventory and player condition. Keep unrelated facts distinct. In inv.status, use semicolon-separated entries with the known body part and side for injuries; labeled vitals such as HP: 18/24 or Pain: 30% require exact established values. Leave unknown values unset.
+3. Build maps only after state is accounted for. Resolve world, region and local placement from the same location facts and initialize the required layers below. Reuse connections and named anchors where given; don't revisit unrelated state to fill out a map.
+4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Do not include the procedure, an audit, or a second answer.
+
 State sections in order: ${STATE_SECTIONS.join(', ')}.
 All field values MUST be strings (e.g. "ct":"28", never numbers or objects), and only the exact field names below are allowed:
 - Scalar sections (use {"<section>":{"fields":{...}}}):
