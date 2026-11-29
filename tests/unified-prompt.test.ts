@@ -13,7 +13,7 @@ test('the heavy seed prompt includes the initializer, saved legacy seed and all 
   expect(prompt).toContain('DO NOT remove')
   expect(prompt).toContain('INITIALIZATION PASS')
   expect(prompt).toContain('INITIALIZATION REQUIRED for empty map layer(s): local, region, world')
-  expect(prompt).toContain('do not pad a layer to reach a tile count')
+  expect(prompt).toContain('do not pad any layer')
   expect(prompt).toContain('Close each tiles or roads array with ]')
 })
 

@@ -126,13 +126,24 @@ test('an empty diff acknowledges the reply once, also after upgrading and restar
 })
 
 test('Rebuild includes older visible transcript and background; the next Analyze does not', async()=>{
-  const rows = Array.from({length:18},(_,i)=>msg(`m${i}`,i%2?'assistant':'user',i===0?'OpeningMarker':`Repeated history ${i}`))
+  const rows = Array.from({length:120},(_,i)=>msg(`m${i}`,i%2?'assistant':'user',i===0?'OpeningMarker':i===41?'The Ferry Guild publicly credited Kris for saving the crossing. They took the ferry from Reed Bank to Salt Pier.':`Repeated history ${i}`))
+  rows.splice(10, 0, msg('hidden','assistant','UnselectedSecret',true),msg('system','system','SystemOnlyMarker'))
   const h = await harness(rows,{})
+  h.result.next = {statePatch:{reputation:'<state:reputation><ent_rep><name>Ferry Guild</name><score>200</score><standing>Trusted</standing><note>The guild publicly credited Kris for saving the crossing.</note></ent_rep></state:reputation>'},mapPatch:{region:{id:'river', name:'River District', tiles:[{id:'bank',name:'Reed Bank',x:0,y:0,w:15,h:15},{id:'pier',name:'Salt Pier',x:20,y:0,w:15,h:15}],roads:[{from:'bank',to:'pier',kind:'ferry'}]}}}
   const seeded = await h.run('rebuild')
   expect(seeded.status).toBe('ready')
+  expect(seeded.message).toContain('from 120 story messages')
+  expect(seeded.state.maps.region.roads).toEqual([expect.objectContaining({from:'bank',to:'pier'})])
+  expect((await h.init()).internalState.sections.reputation).toContain('<name>Ferry Guild</name>')
   const text = h.requests[0].messages.map((x:Bag)=>x.content).join('\n')
   for (const marker of ['OpeningMarker','LoreOnlyMarker','PersonaOnlyMarker','CardOnlyMarker','INITIALIZATION PASS']) expect(text).toContain(marker)
   expect(text).toMatch(/1\. Establish current facts[\s\S]+2\. Seed state[\s\S]+3\. Build maps[\s\S]+4\. Validate and emit/)
+  expect(text).toContain('FULL VISIBLE TRANSCRIPT — 120 messages')
+  expect(text.indexOf('OpeningMarker')).toBeLessThan(text.indexOf('The Ferry Guild publicly credited Kris'))
+  expect(text.indexOf('The Ferry Guild publicly credited Kris')).toBeLessThan(text.indexOf('Repeated history 119'))
+  expect(text).not.toMatch(/UnselectedSecret|SystemOnlyMarker/)
+  expect(text).toContain('Reconstruct each faction’s standing independently')
+  expect(text).toContain('retain earlier visited hubs and confirmed routes')
   h.bgReads.length=0
   rows.push(msg('u3','user','We return three days later.'),msg('a3','assistant','The flooding has cut off the road. The courier made it to the port.'))
   h.result.next = {tier:'timeskip', statePatch:{world:{time:'Morning',weather:'Flooding'}, offscreen_agendas:{Courier:{loc:'Port',agenda:'Deliver the letter'}}}, mapPatch:{}}
@@ -141,6 +152,7 @@ test('Rebuild includes older visible transcript and background; the next Analyze
   expect(h.requests[1].parameters.max_tokens ?? Infinity).toBeGreaterThanOrEqual(h.requests[0].parameters.max_tokens ?? 8192)
   expect(h.bgReads).toEqual([])
   expect(h.requests[1].messages[1].content).not.toContain('OpeningMarker')
+  expect(h.requests[1].messages[1].content).not.toContain('They took the ferry from Reed Bank to Salt Pier.')
   expect(later.status).toBe('ready')
   expect(later.internalState.sections.offscreen_agendas).toContain('<loc>Port</loc>')
 })
