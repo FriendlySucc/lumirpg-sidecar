@@ -53,7 +53,7 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
     await until(()=>notices.slice(n).some(x=>x.type==='status' && ['ready','error','stale'].includes(x.status)))
     return notices.at(-1)!
   }
-  return {run,rows,result,requests,notices,bgReads,files,writes,until,event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:()=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat})}
+  return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:()=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat})}
 }
 
 test('a settled chat analyzes just the newest exchange against JSON; sparse saves are not bootstrap requests', async()=>{
@@ -185,6 +185,43 @@ test('Rebuild reads chat-attached story memory beyond the activated entries and 
   expect((await h.run()).status).toBe('ready')
   expect(requested).toEqual(['story','story'])
   expect(h.requests[1].messages[1].content).not.toContain('EndOfChapterOne')
+})
+
+test('Rebuild profile receives full attached books; settled updates use their own profile', async()=>{
+  const h = await harness([...old], {})
+
+  const host = (globalThis as Bag).spindle
+  host.connections.list = async () => [
+    {id:'selected',name:'Fast',model:'fast-model',provider:'fixture'},
+    {id:'long',name:'Long',model:'long-model',provider:'fixture'},
+  ]
+  await h.send({type:'set_connection',target:'rebuild',connectionId:'long'})
+  await h.send({type:'set_reasoning_mode',reasoningMode:'off'})
+  expect((await h.init()).config).toMatchObject({connectionId:'selected',rebuildConnectionId:'long',reasoningMode:'off'})
+  host.chats.get = async () => ({id:chat,metadata:{chat_world_book_ids:['story']}})
+  const pages: number[] = []
+  host.world_books.entries.list = async (id:string, {offset,userId}:Bag) => {
+    expect(id).toBe('story')
+    expect(userId).toBe(uid)
+    pages.push(offset)
+    return {data:[{id:`chapter-${offset}`,content:offset === 20 ? 'Chapter '.repeat(6500)+'EndOfLongChapter' : `Earlier chapter ${offset}`}],total:21}
+  }
+  expect((await h.run('rebuild')).status).toBe('ready')
+  expect(h.requests[0].connection_id).toBe('long')
+  expect(h.requests[0].messages[1].content).toContain('EndOfLongChapter')
+  expect(pages).toEqual(Array.from({length:21}, (_, i) => i))
+  h.rows.push(msg('u2','user','I wait.'),msg('a2','assistant','Nothing changes.'))
+  expect((await h.run()).status).toBe('ready')
+  expect(h.requests[1].connection_id).toBe('selected')
+  expect(h.requests[1].messages[1].content).not.toContain('EndOfLongChapter')
+  expect(pages).toHaveLength(21)
+  const checkpoint = structuredClone(h.files.get(jsonKey))
+  host.generate.rawStream = async function* () { throw new Error('context_length_exceeded') }
+  expect((await h.run('rebuild')).message).toContain('Choose a Rebuild connection with a larger context window')
+  expect(h.files.get(jsonKey)).toEqual(checkpoint)
+  host.connections.list = async () => [{id:'selected',name:'Fast',model:'fast-model',provider:'fixture'}]
+  expect((await h.run('rebuild')).message).toContain('Rebuild connection is unavailable')
+  expect(h.requests).toHaveLength(2)
 })
 
 test('empty attached books are distinguished from unavailable ones', async()=>{

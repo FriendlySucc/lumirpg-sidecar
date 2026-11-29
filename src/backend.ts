@@ -127,7 +127,8 @@ async function readUserConfig(userId: string): Promise<UserConfig> {
       fallback: { connectionId: null, reasoningMode: 'inherit' },
     })
     const connectionId = typeof raw?.connectionId === 'string' && raw.connectionId.trim() ? raw.connectionId.trim() : null
-    return { connectionId, reasoningMode: normalizeReasoningMode(raw?.reasoningMode) }
+    const rebuildConnectionId = typeof raw?.rebuildConnectionId === 'string' ? raw.rebuildConnectionId.trim() || null : null
+    return { connectionId, rebuildConnectionId, reasoningMode: normalizeReasoningMode(raw?.reasoningMode) }
   } catch {
     return { connectionId: null, reasoningMode: 'inherit' }
   }
@@ -397,14 +398,12 @@ async function readStoryBackground(
 
   if (spindle.permissions.has('world_books') && spindle.world_books) {
     if (typeof spindle.world_books.entries?.list === 'function') {
-      let remaining = 48000
-      let pagesLeft = 20
       for (const bookId of attachedIds) {
-        if (cancelled() || pagesLeft <= 0) { attachedIncomplete = true; break }
+        if (cancelled()) { attachedIncomplete = true; break }
         try {
           const seen = new Set<string>()
           for (let offset = 0; ;) {
-            if (cancelled() || pagesLeft-- <= 0) { attachedIncomplete = true; break }
+            if (cancelled()) { attachedIncomplete = true; break }
             const {data, total} = await spindle.world_books.entries.list(bookId, {limit: 100, offset, userId})
             if (!Array.isArray(data) || !Number.isSafeInteger(total) || total < 0 || (!data.length && offset < total)) throw new Error('Incomplete lorebook page')
             if (offset === 0 && total === 0 && !data.length && !cancelled()) {
@@ -418,9 +417,6 @@ async function readStoryBackground(
               const text = typeof entry.content === 'string' ? prepareMessageText(entry.content) : ''
               if (!text || attachedText.has(text)) continue
               const title = clip(entry.comment, 120) || 'Lore entry'
-              const cost = JSON.stringify({title, text}).length + 1
-              if (cost > remaining) { attachedIncomplete = true; continue }
-              remaining -= cost
               attachedText.add(text)
               attached.push({title, text})
             }
@@ -565,6 +561,7 @@ async function runAnalysis(
   let runId = `run_${Date.now()}`
   let timedOut = false
   let startedAt = Date.now()
+  let heavy = mode === 'rebuild'
 
   try {
     if (!spindle.permissions.has('generation')) {
@@ -596,21 +593,24 @@ async function runAnalysis(
     fallbackState = record.state
     const effectiveConfig: EffectiveConfig = {
       ...record.config,
-      connectionId: userConfig.connectionId,
+      ...userConfig,
       reasoningMode: userConfig.reasoningMode ?? 'inherit',
     }
 
     if (trigger === 'auto' && (!record.config.enabled || !record.config.autoUpdate)) return
 
-    if (!userConfig.connectionId) {
-      emitStatus(rt.userId, rt.chatId, 'error', 'Pick a background connection (e.g. Terra) in Settings first.', record.state, effectiveConfig, origin, record.archives, record.internalState)
+    // Empty sections alone do not make a saved chat uninitialized.
+    heavy = heavy || !record.internalState || !record.state.analyzedMessageId
+    const connectionId = heavy ? userConfig.rebuildConnectionId ?? userConfig.connectionId : userConfig.connectionId
+    if (!connectionId) {
+      emitStatus(rt.userId, rt.chatId, 'error', heavy ? 'Pick a Rebuild or Update connection in Settings first.' : 'Pick an Update connection in Settings first.', record.state, effectiveConfig, origin, record.archives, record.internalState)
       return
     }
 
     const connections = await listConnections(rt.userId)
-    const chosen = connections.find((c) => c.id === userConfig.connectionId)
+    const chosen = connections.find((c) => c.id === connectionId)
     if (!chosen) {
-      emitStatus(rt.userId, rt.chatId, 'error', 'Selected background connection is unavailable. Pick another in Settings.', record.state, effectiveConfig, origin, record.archives, record.internalState)
+      emitStatus(rt.userId, rt.chatId, 'error', `Selected ${heavy && userConfig.rebuildConnectionId ? 'Rebuild' : 'Update'} connection is unavailable. Pick another in Settings.`, record.state, effectiveConfig, origin, record.archives, record.internalState)
       return
     }
 
@@ -624,9 +624,6 @@ async function runAnalysis(
       emitStatus(rt.userId, rt.chatId, 'stale', record.state.staleReason || 'Chat history diverged. Use Rebuild.', record.state, effectiveConfig, origin, record.archives, record.internalState)
       return
     }
-    // Sparseness is NOT a reason to initialize again. A valid previous turn can
-    // intentionally have empty sections or layers for the entire story.
-    const heavy = mode === 'rebuild' || !record.internalState || !record.state.analyzedMessageId
     const editing = editInstruction !== undefined
     if (editing && heavy) throw new Error('Analyze or Rebuild this chat before requesting an Atlas edit.')
     let fullRead = heavy
@@ -679,7 +676,7 @@ async function runAnalysis(
     const update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy ? null : prepareAnalyze(messages, baseMap, seedState)
     const name = background?.personaName || [...messages].reverse().find(m => m.role === 'user' && m.name)?.name
     const userPrompt = update?.prompt ?? buildRebuildPrompt(messages, baseMap, seedState, name, background?.context)
-    const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing or over budget)' : ''}`
+    const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing)' : ''}`
 
     // Runs are serialized by enqueue. Only an actual cancellation should advance
     // the epoch; starting this job must not invalidate already queued turns.
@@ -873,11 +870,14 @@ async function runAnalysis(
   } catch (err) {
     if (controller && myEpoch !== rt.epoch) return
     const isAbort = Boolean(controller?.signal.aborted) || (err instanceof Error && err.name === 'AbortError')
+    const reason = err instanceof Error ? err.message : String(err)
+    const contextHint = heavy && /context[_ -](?:length|window)|too many (?:input )?tokens|prompt (?:is )?too long/i.test(reason)
+      ? ' Choose a Rebuild connection with a larger context window. Previous Atlas kept.' : ''
     const detail = timedOut
       ? `Atlas update timed out after ${Math.round((Date.now() - startedAt) / 1000)}s. Previous map kept.`
       : isAbort
         ? 'Atlas update was cancelled. Previous map kept.'
-        : `Atlas update failed: ${err instanceof Error ? err.message : String(err)}`
+        : `Atlas update failed: ${reason}${contextHint}`
     spindle.log.warn(`LumiAtlas (${runId}): ${detail}`)
     emitStatus(rt.userId, rt.chatId, 'error', detail, fallbackState, undefined, origin)
   } finally {
@@ -1109,7 +1109,7 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
             config: {
               enabled: false,
               autoUpdate: true,
-              connectionId: userConfig.connectionId,
+              ...userConfig,
               reasoningMode: userConfig.reasoningMode ?? 'inherit',
             },
             connections,
@@ -1137,7 +1137,7 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
       })
       const effective: EffectiveConfig = {
         ...record.config,
-        connectionId: userConfig.connectionId,
+        ...userConfig,
         reasoningMode: userConfig.reasoningMode ?? 'inherit',
       }
       const statusMessage = rt.busy
@@ -1179,7 +1179,9 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
       }
       const prevUserConfig = await readUserConfig(userId)
       const reasoningMode = prevUserConfig.reasoningMode ?? 'inherit'
-      await writeUserConfig(userId, { connectionId, reasoningMode })
+      const target = msg.target === 'rebuild' ? 'rebuildConnectionId' : 'connectionId'
+      const nextUserConfig = { ...prevUserConfig, [target]: connectionId, reasoningMode }
+      await writeUserConfig(userId, nextUserConfig)
       const activeChatId = await getActiveChatId(userId)
       const rt = activeChatId ? getRuntime(userId, activeChatId) : null
       const record = rt ? await loadChatRecord(rt) : null
@@ -1187,13 +1189,14 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
         userId,
         activeChatId,
         'ready',
-        connectionId ? 'Background connection saved.' : 'Background connection cleared.',
+        target === 'rebuildConnectionId'
+          ? connectionId ? 'Rebuild connection saved.' : 'Rebuild now uses the Update connection.'
+          : connectionId ? 'Update connection saved.' : 'Update connection cleared.',
         record?.state ?? null,
         {
           enabled: record?.config.enabled ?? false,
           autoUpdate: record?.config.autoUpdate ?? true,
-          connectionId,
-          reasoningMode,
+          ...nextUserConfig,
         },
         origin,
         record?.archives,
@@ -1204,7 +1207,7 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
     if (msg.type === 'set_reasoning_mode') {
       const reasoningMode = normalizeReasoningMode(msg.reasoningMode)
       const prevUserConfig = await readUserConfig(userId)
-      await writeUserConfig(userId, { connectionId: prevUserConfig.connectionId, reasoningMode })
+      await writeUserConfig(userId, { ...prevUserConfig, reasoningMode })
       const activeChatId = await getActiveChatId(userId)
       const rt = activeChatId ? getRuntime(userId, activeChatId) : null
       const record = rt ? await loadChatRecord(rt) : null
@@ -1219,7 +1222,7 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
         {
           enabled: record?.config.enabled ?? false,
           autoUpdate: record?.config.autoUpdate ?? true,
-          connectionId: prevUserConfig.connectionId,
+          ...prevUserConfig,
           reasoningMode,
         },
         origin,
@@ -1253,7 +1256,7 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
           nextRecord.state,
           {
             ...nextConfig,
-            connectionId: userConfig.connectionId,
+            ...userConfig,
             reasoningMode: userConfig.reasoningMode ?? 'inherit',
           },
           origin,

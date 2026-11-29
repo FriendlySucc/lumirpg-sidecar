@@ -104,6 +104,7 @@ import type { InternalState } from './internal-state.js'
 
 export interface UserConfig {
   connectionId: string | null
+  rebuildConnectionId?: string | null
   reasoningMode?: 'inherit' | 'off'
 }
 
@@ -111,6 +112,7 @@ export interface EffectiveConfig {
   enabled: boolean
   autoUpdate: boolean
   connectionId: string | null
+  rebuildConnectionId?: string | null
   reasoningMode: 'inherit' | 'off'
 }
 
@@ -159,7 +161,7 @@ export type BackendToFrontendMessage =
 
 export type FrontendToBackendMessage =
   | { type: 'init'; requestId?: string | null; chatId?: string | null }
-  | { type: 'set_connection'; connectionId: string | null }
+  | { type: 'set_connection'; connectionId: string | null; target?: 'rebuild' }
   | { type: 'set_reasoning_mode'; reasoningMode: 'inherit' | 'off' }
   | { type: 'set_chat_config'; chatId: string; enabled?: boolean; autoUpdate?: boolean }
   | { type: 'analyze'; chatId: string; mode: 'update' | 'rebuild' }

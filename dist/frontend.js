@@ -2418,9 +2418,12 @@ function setup(ctx) {
   header.append(titleGroup, actions);
   const settingsBox = el2("div", "la-settings");
   settingsBox.hidden = true;
-  const connField = el2("label", "la-field", "Background Model");
+  const connField = el2("label", "la-field", "Background Model · Updates");
   const connSelect = el2("select", "la-select");
   connField.append(connSelect);
+  const rebuildConnField = el2("label", "la-field", "Background Model · Rebuild & first build");
+  const rebuildConnSelect = el2("select", "la-select");
+  rebuildConnField.append(rebuildConnSelect);
   const toggles = el2("div", "la-toggles");
   const enabledLabel = el2("label", "la-check");
   const enabledInput = el2("input");
@@ -2447,7 +2450,7 @@ function setup(ctx) {
   editBtn.type = "submit";
   const editHelp = el2("div", "la-subtitle", "Edits this chat’s saved Atlas using the background model. Does not send a chat message.");
   editForm.append(editLabel, editHelp, editBtn);
-  settingsBox.append(connField, toggles, editForm);
+  settingsBox.append(connField, rebuildConnField, toggles, editForm);
   const errorBanner = el2("div", "la-banner la-banner-error");
   errorBanner.hidden = true;
   const staleBanner = el2("div", "la-banner la-banner-stale");
@@ -2812,7 +2815,7 @@ function setup(ctx) {
     hudBadge.textContent = layer && layer.tiles.length > 0 ? `${layer.name}${state.scale === "local" ? ` · F${state.floor}` : ""} (${tiles.length})` : state.scale.toUpperCase();
     if (!layer || tiles.length === 0) {
       emptyOverlay.hidden = false;
-      emptyOverlay.replaceChildren(el2("strong", undefined, `No ${state.scale} tiles yet`), el2("span", undefined, state.config.connectionId ? "Click Analyze to generate." : "Pick a model in Settings, then Analyze."));
+      emptyOverlay.replaceChildren(el2("strong", undefined, `No ${state.scale} tiles yet`), el2("span", undefined, state.config.rebuildConnectionId ?? state.config.connectionId ? "Click Analyze to generate." : "Pick a model in Settings, then Analyze."));
       return;
     }
     emptyOverlay.hidden = true;
@@ -3217,8 +3220,9 @@ ${tile.summary}` : ""}`;
     }
     const hasChat = !!state.activeChatId;
     const hasConn = !!state.config.connectionId;
-    analyzeBtn.disabled = !hasChat || !hasConn || state.busy;
-    rebuildBtn.disabled = !hasChat || !hasConn || state.busy;
+    const hasRebuildConn = !!(state.config.rebuildConnectionId ?? state.config.connectionId);
+    analyzeBtn.disabled = !hasChat || !(state.atlas?.analyzedMessageId ? hasConn : hasRebuildConn) || state.busy;
+    rebuildBtn.disabled = !hasChat || !hasRebuildConn || state.busy;
     editInput.disabled = !hasChat || !hasConn || state.busy;
     editBtn.disabled = editInput.disabled || !state.atlas?.analyzedMessageId || state.atlas.stale || !editInput.value.trim();
     cancelBtn.hidden = !state.busy;
@@ -3230,16 +3234,27 @@ ${tile.summary}` : ""}`;
       browser.hidden = state.settingsOpen;
       settingsBtn.textContent = state.settingsOpen ? "Close Settings" : "⚙ Settings";
     }
-    connSelect.replaceChildren();
-    const blank = el2("option", undefined, state.connections.length ? "— Select a connection —" : "No connections available");
-    blank.value = "";
-    connSelect.append(blank);
-    for (const c of state.connections) {
-      const opt = el2("option", undefined, c.model ? `${c.name} (${c.model})` : c.name);
-      opt.value = c.id;
-      connSelect.append(opt);
+    for (const [select, id, placeholder] of [
+      [connSelect, state.config.connectionId, state.connections.length ? "— Select a connection —" : "No connections available"],
+      [rebuildConnSelect, state.config.rebuildConnectionId, "Same as Updates"]
+    ]) {
+      select.replaceChildren();
+      const blank = el2("option", undefined, placeholder);
+      blank.value = "";
+      select.append(blank);
+      for (const c of state.connections) {
+        const opt = el2("option", undefined, c.model ? `${c.name} (${c.model})` : c.name);
+        opt.value = c.id;
+        select.append(opt);
+      }
+      if (id && !state.connections.some((c) => c.id === id)) {
+        const missing = el2("option", undefined, "Saved connection unavailable");
+        missing.value = id;
+        select.append(missing);
+      }
+      select.value = id ?? "";
+      select.disabled = state.busy;
     }
-    connSelect.value = state.config.connectionId ?? "";
     enabledInput.checked = state.config.enabled;
     enabledInput.disabled = !hasChat;
     autoInput.checked = state.config.autoUpdate;
@@ -3357,6 +3372,10 @@ ${state.stream.outputTail}`;
     state.error = null;
     send({ type: "set_connection", connectionId: val });
     renderAll();
+  });
+  on(rebuildConnSelect, "change", () => {
+    state.error = null;
+    send({ type: "set_connection", target: "rebuild", connectionId: rebuildConnSelect.value || null });
   });
   on(enabledInput, "change", () => {
     if (!state.activeChatId)
