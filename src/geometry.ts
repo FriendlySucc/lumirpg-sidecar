@@ -214,6 +214,28 @@ function tryParseObject(text: string): { ok: true; value: Record<string, unknown
   }
 }
 
+/** Diagnose structure without guessing at missing entries or accepting a partial patch. */
+function jsonDelimiterError(text: string): string | undefined {
+  const stack: string[] = []
+  let inString = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (ch === '\\') i++
+      else if (ch === '"') inString = false
+    } else if (ch === '"') inString = true
+    else if (ch === '{' || ch === '[') stack.push(ch === '{' ? '}' : ']')
+    else if (ch === '}' || ch === ']') {
+      const expected = stack.pop()
+      if (expected !== ch) return expected
+        ? `Expected '${expected}' before '${ch}' at character ${i + 1}`
+        : `Unexpected '${ch}' at character ${i + 1}`
+    }
+  }
+  if (inString) return 'Response ended inside a JSON string'
+  if (stack.length) return `Response ended before closing '${stack.at(-1)}'`
+}
+
 /** Extract JSON object from raw LLM output (handles markdown fences, surrounding prose, and minor escaping quirks). */
 export function extractJsonObject(raw: string): Record<string, unknown> {
   const trimmed = raw.trim()
@@ -248,8 +270,8 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     lastErr = repaired.error
   }
 
-  const tail = candidate.slice(-80).replace(/\s+/g, ' ').trim()
-  throw new Error(`Analyzer response did not contain valid JSON (${lastErr}; tail: "${tail}").`)
+  const structure = start >= 0 ? jsonDelimiterError(candidate.slice(start)) : undefined
+  throw new Error(`Analyzer response did not contain valid JSON (${structure ?? lastErr}). Nothing was saved.`)
 }
 
 function clamp(n: number, min: number, max: number): number {

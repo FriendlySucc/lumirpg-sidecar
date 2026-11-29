@@ -25,7 +25,7 @@ export function buildRebuildPrompt(
     : ''
   const emptyScales = (['local', 'region', 'world'] as const).filter(s => !map.maps[s]?.tiles?.length)
   const mapInitNote = emptyScales.length
-    ? `INITIALIZATION REQUIRED for empty map layer(s): ${emptyScales.join(', ')}. Populate EVERY empty layer in mapPatch now (build world once with 6–10 macro regions/kingdoms/districts and preserve it on later turns; build region with 6–10 surrounding areas; build local with 6–10 connected tiles). `
+    ? `INITIALIZATION REQUIRED for empty map layer(s): ${emptyScales.join(', ')}. Seed every empty layer with established anchors. Aim for 6–10 connected local tiles when supported. For region and world, include only the areas and routes needed to place the current scene or preserve established travel; do not pad a layer to reach a tile count. `
     : ''
   const populatedSections = Object.values(state.sections).filter(xml => {
     const inner = xml.replace(/^<state:[^>]+>|<\/state:[^>]+>$/g, '').trim()
@@ -45,7 +45,7 @@ Work in this order; do not output the checklist or reasoning:
 1. Establish current facts from the transcript first. Identify the player, latest location and time, who is present, and what is still true; use background as reference, not as a new event.
 2. Seed state before drawing maps. Record supported scene, people, relationships, plot, inventory and player condition. Keep unrelated facts distinct. In inv.status, use semicolon-separated entries with the known body part and side for injuries; labeled vitals such as HP: 18/24 or Pain: 30% require exact established values. Leave unknown values unset.
 3. Build maps only after state is accounted for. Resolve world, region and local placement from the same location facts and initialize the required layers below. Reuse connections and named anchors where given; don't revisit unrelated state to fill out a map.
-4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Do not include the procedure, an audit, or a second answer.
+4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Close each tiles or roads array with ] before closing its layer object with }. Omit empty optional fields. Do not include the procedure, an audit, or a second answer.
 
 State sections in order: ${STATE_SECTIONS.join(', ')}.
 All field values MUST be strings (e.g. "ct":"28", never numbers or objects), and only the exact field names below are allowed:

@@ -26,6 +26,13 @@ describe('LumiAtlas geometry & sanitization', () => {
     expect(() => extractJsonObject('no json here')).toThrow()
   })
 
+  test('reports a mismatched JSON delimiter at the broken array, not at the tail', () => {
+    const broken = '{"statePatch":{},"mapPatch":{"local":{"tiles":[{"id":"room"}},"world":{"roads":[]}}}'
+    expect(() => extractJsonObject(broken)).toThrow(/expected '\]' before '\}' at character \d+/i)
+    expect(() => extractJsonObject('{"statePatch":{},"mapPatch":{"world":{"roads":[{"from":"a","to":"b"}')).toThrow(/ended before closing '\]'/i)
+    expect(extractJsonObject('{"note":"literal ] and }"}')).toEqual({ note: 'literal ] and }' })
+  })
+
   test('resolveOverlaps separates colliding tiles on the same floor without moving preserved tiles', () => {
     const base: Tile = {
       id: 'lobby',

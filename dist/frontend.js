@@ -1768,12 +1768,12 @@ ${HEALTH_STYLES}
 /* ── Thinking ── */
 .la-thinking { border: 1px solid #2a2520; border-radius: 8px; background: #14110e; overflow: hidden; }
 .la-thinking[hidden] { display: none; }
-.la-thinking-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; background: rgba(196,151,60,0.06); border-bottom: 1px solid #2a2520; cursor: pointer; user-select: none; }
+.la-thinking-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; padding: 5px 8px; background: rgba(196,151,60,0.06); border-bottom: 1px solid #2a2520; cursor: pointer; user-select: none; }
 .la-thinking-title { display: flex; align-items: center; gap: 5px; font-size: 0.92em; font-weight: 600; color: #d4c4a0; }
 .la-thinking-dot { width: 5px; height: 5px; border-radius: 50%; background: #c4973c; flex: none; }
 .la-thinking-dot.la-pulse { animation: la-pulse 1.2s ease-in-out infinite; }
 @keyframes la-pulse { 0%,100% { opacity: 0.3; } 50% { opacity: 1; } }
-.la-thinking-meta { font-size: 0.85em; color: #8a8078; }
+.la-thinking-meta { min-width: 0; overflow-wrap: anywhere; font-size: 0.85em; color: #8a8078; }
 .la-thinking-body { margin: 0; padding: 6px 8px; max-height: 100px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 0.85em; line-height: 1.4; white-space: pre-wrap; word-break: break-word; color: #a09890; background: #0f0d0b; }
 .la-thinking-body[hidden] { display: none; }
 

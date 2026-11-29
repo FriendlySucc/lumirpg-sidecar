@@ -146,6 +146,31 @@ function tryParseObject(text) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
+function jsonDelimiterError(text) {
+  const stack = [];
+  let inString = false;
+  for (let i = 0;i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\")
+        i++;
+      else if (ch === '"')
+        inString = false;
+    } else if (ch === '"')
+      inString = true;
+    else if (ch === "{" || ch === "[")
+      stack.push(ch === "{" ? "}" : "]");
+    else if (ch === "}" || ch === "]") {
+      const expected = stack.pop();
+      if (expected !== ch)
+        return expected ? `Expected '${expected}' before '${ch}' at character ${i + 1}` : `Unexpected '${ch}' at character ${i + 1}`;
+    }
+  }
+  if (inString)
+    return "Response ended inside a JSON string";
+  if (stack.length)
+    return `Response ended before closing '${stack.at(-1)}'`;
+}
 function extractJsonObject(raw) {
   const trimmed = raw.trim();
   if (!trimmed)
@@ -180,8 +205,8 @@ function extractJsonObject(raw) {
       return repaired.value;
     lastErr = repaired.error;
   }
-  const tail = candidate.slice(-80).replace(/\s+/g, " ").trim();
-  throw new Error(`Analyzer response did not contain valid JSON (${lastErr}; tail: "${tail}").`);
+  const structure = start >= 0 ? jsonDelimiterError(candidate.slice(start)) : undefined;
+  throw new Error(`Analyzer response did not contain valid JSON (${structure ?? lastErr}). Nothing was saved.`);
 }
 function clamp(n, min, max) {
   return Math.max(min, Math.min(max, n));
@@ -1388,7 +1413,7 @@ ${m.content}`;
   const playerLine = cleanPlayer ? `Player character name: "${cleanPlayer}". ALWAYS use "${cleanPlayer}" (never "Player" or "Protagonist") for the player pin and state records.
 ` : "";
   const emptyScales = ["local", "region", "world"].filter((s) => !map.maps[s]?.tiles?.length);
-  const mapInitNote = emptyScales.length ? `INITIALIZATION REQUIRED for empty map layer(s): ${emptyScales.join(", ")}. Populate EVERY empty layer in mapPatch now (build world once with 6\u201310 macro regions/kingdoms/districts and preserve it on later turns; build region with 6\u201310 surrounding areas; build local with 6\u201310 connected tiles). ` : "";
+  const mapInitNote = emptyScales.length ? `INITIALIZATION REQUIRED for empty map layer(s): ${emptyScales.join(", ")}. Seed every empty layer with established anchors. Aim for 6\u201310 connected local tiles when supported. For region and world, include only the areas and routes needed to place the current scene or preserve established travel; do not pad a layer to reach a tile count. ` : "";
   const populatedSections = Object.values(state.sections).filter((xml) => {
     const inner = xml.replace(/^<state:[^>]+>|<\/state:[^>]+>$/g, "").trim();
     return Boolean(inner && inner !== "\u2205" && inner !== "\xD8");
@@ -1407,7 +1432,7 @@ Work in this order; do not output the checklist or reasoning:
 1. Establish current facts from the transcript first. Identify the player, latest location and time, who is present, and what is still true; use background as reference, not as a new event.
 2. Seed state before drawing maps. Record supported scene, people, relationships, plot, inventory and player condition. Keep unrelated facts distinct. In inv.status, use semicolon-separated entries with the known body part and side for injuries; labeled vitals such as HP: 18/24 or Pain: 30% require exact established values. Leave unknown values unset.
 3. Build maps only after state is accounted for. Resolve world, region and local placement from the same location facts and initialize the required layers below. Reuse connections and named anchors where given; don't revisit unrelated state to fill out a map.
-4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Do not include the procedure, an audit, or a second answer.
+4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Close each tiles or roads array with ] before closing its layer object with }. Omit empty optional fields. Do not include the procedure, an audit, or a second answer.
 
 State sections in order: ${STATE_SECTIONS.join(", ")}.
 All field values MUST be strings (e.g. "ct":"28", never numbers or objects), and only the exact field names below are allowed:
