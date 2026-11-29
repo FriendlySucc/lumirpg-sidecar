@@ -341,8 +341,17 @@ async function readStoryBackground(
   chatId: string,
   userId: string,
   characterId?: string,
-): Promise<{ context: string; personaName: string | null }> {
+  attachedBookIds?: unknown,
+  cancelled: () => boolean = () => false,
+): Promise<{ context: string; personaName: string | null; attachedCount: number; attachedIncomplete: boolean }> {
   const parts: string[] = []
+  const attachedIds = new Set(Array.isArray(attachedBookIds)
+    ? attachedBookIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [])
+  const attached: {title: string; text: string}[] = []
+  const attachedEntries = new Set<string>()
+  const attachedText = new Set<string>()
+  let attachedIncomplete = false
   let personaName: string | null = null
   const clip = (raw: unknown, max: number): string =>
     typeof raw === 'string' ? raw.trim().slice(0, max) : ''
@@ -387,16 +396,57 @@ async function readStoryBackground(
   }
 
   if (spindle.permissions.has('world_books') && spindle.world_books) {
+    if (typeof spindle.world_books.entries?.list === 'function') {
+      let remaining = 48000
+      let pagesLeft = 20
+      for (const bookId of attachedIds) {
+        if (cancelled() || pagesLeft <= 0) { attachedIncomplete = true; break }
+        try {
+          const seen = new Set<string>()
+          for (let offset = 0; ;) {
+            if (cancelled() || pagesLeft-- <= 0) { attachedIncomplete = true; break }
+            const {data, total} = await spindle.world_books.entries.list(bookId, {limit: 100, offset, userId})
+            if (!Array.isArray(data) || !Number.isSafeInteger(total) || total < 0 || (!data.length && offset < total)) throw new Error('Incomplete lorebook page')
+            if (offset === 0 && total === 0 && !data.length && !cancelled()) {
+              if (typeof spindle.world_books.get !== 'function' || !(await spindle.world_books.get(bookId, userId))) attachedIncomplete = true
+            }
+            for (const entry of data) {
+              if (!entry?.id || seen.has(entry.id)) throw new Error('Invalid or repeated lorebook entry')
+              seen.add(entry.id)
+              attachedEntries.add(entry.id)
+              if (entry.disabled) continue
+              const text = typeof entry.content === 'string' ? prepareMessageText(entry.content) : ''
+              if (!text || attachedText.has(text)) continue
+              const title = clip(entry.comment, 120) || 'Lore entry'
+              const cost = JSON.stringify({title, text}).length + 1
+              if (cost > remaining) { attachedIncomplete = true; continue }
+              remaining -= cost
+              attachedText.add(text)
+              attached.push({title, text})
+            }
+            offset += data.length
+            if (offset >= total || !data.length) break
+          }
+        } catch {
+          attachedIncomplete = true
+          spindle.log.warn('LumiAtlas: could not read every entry in a chat-attached lorebook.')
+        }
+      }
+    } else attachedIncomplete = attachedIds.size > 0
     try {
       const loreLines: string[] = []
       let budget = 6000
-      const seenEntryIds = new Set<string>()
-      if (typeof spindle.world_books.getActivated === 'function' && typeof spindle.world_books.entries?.get === 'function') {
+      const seenEntryIds = new Set(attachedEntries)
+      if (!cancelled() && typeof spindle.world_books.getActivated === 'function' && typeof spindle.world_books.entries?.get === 'function') {
         const activated = await spindle.world_books.getActivated(chatId, userId)
-        for (const item of Array.isArray(activated) ? activated.slice(0, 12) : []) {
-          if (!item?.id || seenEntryIds.has(item.id) || budget <= 200) continue
+        let lookupsLeft = 12
+        for (const item of Array.isArray(activated) ? activated : []) {
+          if (cancelled() || lookupsLeft <= 0 || budget <= 200) break
+          if (!item?.id || seenEntryIds.has(item.id) || (item.bookId && attachedIds.has(item.bookId))) continue
           seenEntryIds.add(item.id)
+          lookupsLeft--
           const entry = await spindle.world_books.entries.get(item.id, userId)
+          if (entry?.disabled || (entry?.world_book_id && attachedIds.has(entry.world_book_id))) continue
           const body = clip(entry?.content, Math.min(1200, budget))
           if (!body) continue
           const label = clip(entry?.comment || item.comment || item.keys?.join(', '), 80) || 'Lore'
@@ -406,7 +456,8 @@ async function readStoryBackground(
       }
       if (budget > 600 && charWorldBookIds.length && typeof spindle.world_books.entries?.list === 'function') {
         for (const bookId of charWorldBookIds.slice(0, 2)) {
-          if (budget <= 400) break
+          if (cancelled() || budget <= 400) break
+          if (attachedIds.has(bookId)) continue
           const listed = await spindle.world_books.entries.list(bookId, { limit: 25, userId })
           const entries = Array.isArray(listed?.data) ? listed.data : []
           const prioritized = [
@@ -428,9 +479,11 @@ async function readStoryBackground(
     } catch (err) {
       spindle.log.warn(`LumiAtlas: could not read world books: ${err instanceof Error ? err.message : String(err)}`)
     }
-  }
+  } else attachedIncomplete = attachedIds.size > 0
 
-  return { context: parts.join('\n\n').slice(0, 14000), personaName }
+  const memory = attached.length ? `\n\n[CHAT-ATTACHED LOREBOOKS]\n${JSON.stringify(attached)}` : ''
+  return { context: parts.join('\n\n').slice(0, 14000) + memory, personaName,
+    attachedCount: attached.length, attachedIncomplete }
 }
 
 function archiveLayerIfChanged(record: ChatRecord, nextState: AtlasState, rebuilding: boolean): Record<Scale, MapLayer[]> {
@@ -620,11 +673,13 @@ async function runAnalysis(
         seedState = blankInternalState()
       }
     }
-    const background = heavy ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined) : null
+    const background = heavy ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined, chatMeta.metadata?.chat_world_book_ids,
+      () => myEpoch !== rt.epoch || (!expected && Boolean(rt.generation))) : null
     if (myEpoch !== rt.epoch || (!expected && rt.generation)) return
     const update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy ? null : prepareAnalyze(messages, baseMap, seedState)
     const name = background?.personaName || [...messages].reverse().find(m => m.role === 'user' && m.name)?.name
     const userPrompt = update?.prompt ?? buildRebuildPrompt(messages, baseMap, seedState, name, background?.context)
+    const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing or over budget)' : ''}`
 
     // Runs are serialized by enqueue. Only an actual cancellation should advance
     // the epoch; starting this job must not invalidate already queued turns.
@@ -652,7 +707,7 @@ async function runAnalysis(
       rt.userId,
       rt.chatId,
       'updating',
-      editing ? `Applying your Atlas instruction with ${chosen.name}…` : heavy ? `Building the Atlas from ${messages.length} story messages with ${chosen.name}…` : `Checking the newest turn with ${chosen.name}…`,
+      editing ? `Applying your Atlas instruction with ${chosen.name}…` : heavy ? `Building the Atlas from ${messages.length} story messages${loreStatus} with ${chosen.name}…` : `Checking the newest turn with ${chosen.name}…`,
       record.state,
       effectiveConfig,
       origin,
@@ -808,7 +863,7 @@ async function runAnalysis(
       rt.userId,
       rt.chatId,
       'ready',
-      `${editing ? 'Atlas edit saved' : heavy ? `Atlas built from ${messages.length} story messages (${counts})` : noStoryChanges ? 'Turn checked — no story changes' : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${content.length} JSON chars.`,
+      `${editing ? 'Atlas edit saved' : heavy ? `Atlas built from ${messages.length} story messages${loreStatus} (${counts})` : noStoryChanges ? 'Turn checked — no story changes' : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${content.length} JSON chars.`,
       nextState,
       effectiveConfig,
       origin,

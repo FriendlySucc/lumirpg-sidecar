@@ -157,6 +157,47 @@ test('Rebuild includes older visible transcript and background; the next Analyze
   expect(later.internalState.sections.offscreen_agendas).toContain('<loc>Port</loc>')
 })
 
+test('Rebuild reads chat-attached story memory beyond the activated entries and first page', async()=>{
+  const h = await harness([...old], {})
+  const host = (globalThis as Bag).spindle
+  host.chats.get = async () => ({id:chat, character_id:'char', metadata:{chat_world_book_ids:['story','story']}})
+  const requested: string[] = []
+  const entries = [
+    {id:'one',comment:'Chapter 1',content:'The old guild bargain. ' + 'Memory detail. '.repeat(100) + 'EndOfChapterOne'},
+    {id:'disabled',disabled:true,content:'DoNotImport'},
+    {id:'two',comment:'Chapter 2',content:'The dock was reopened.'},
+    {id:'copy',content:'The dock was reopened.'},
+  ]
+  host.world_books.entries.list = async (id:string, options:Bag) => {
+    requested.push(id)
+    return {data:entries.slice(options.offset,options.offset + 2),total:entries.length}
+  }
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const prompt = h.requests[0].messages[1].content
+  expect(prompt).toContain('CHAT-ATTACHED LOREBOOKS')
+  expect(prompt).toContain('EndOfChapterOne')
+  expect(prompt).toContain('The dock was reopened.')
+  expect(prompt.split('The dock was reopened.')).toHaveLength(2)
+  expect(prompt).not.toContain('DoNotImport')
+  expect(requested).toEqual(['story','story'])
+  expect(h.notices.some(n=>n.message?.includes('2 attached lorebook entries'))).toBe(true)
+  h.rows.push(msg('u2','user','I wait.'),msg('a2','assistant','Nothing changes.'))
+  expect((await h.run()).status).toBe('ready')
+  expect(requested).toEqual(['story','story'])
+  expect(h.requests[1].messages[1].content).not.toContain('EndOfChapterOne')
+})
+
+test('empty attached books are distinguished from unavailable ones', async()=>{
+  const h = await harness([...old], {})
+  const host = (globalThis as Bag).spindle
+  host.chats.get = async () => ({id:chat, metadata:{chat_world_book_ids:['empty']}})
+  host.world_books.entries.list = async () => ({data:[],total:0})
+  host.world_books.get = async (id:string, user:string) => ({id: id === 'empty' && user === uid ? id : null})
+  expect((await h.run('rebuild')).message).not.toContain('some attached lore missing')
+  host.world_books.get = async () => null
+  expect((await h.run('rebuild')).message).toContain('some attached lore missing')
+})
+
 test('Rebuild replaces a redrawn zone without archiving a duplicate, but preserves different zones', async()=>{
   const h = await harness(old, {})
   const result = (id: string, name: string, rooms: string[]) => ({statePatch:{}, mapPatch:{local:{id, name, currentTileId:`${id}_0`,
