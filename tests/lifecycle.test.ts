@@ -422,6 +422,29 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(host.listenerCount()).toBe(0)
   })
 
+  test('Atlas edit form submits only to Atlas and keeps an unsuccessful draft', () => {
+    const host = createMockHost(win.document as unknown as Document)
+    const teardown = setup(host.ctx as unknown as Parameters<typeof setup>[0])
+    host.emitBackend({type:'init', requestId:'uuid-v4-1', activeChatId:'chat_abc',
+      config:{enabled:true,autoUpdate:true,connectionId:'sidecar',reasoningMode:'off'},
+      connections:[], state: makeSampleState(), busy:false, statusMessage:'Ready', error:null})
+    const form = host.tabRoot.querySelector('.la-edit-form')!
+    const input = form.querySelector('textarea')!
+    const button = form.querySelector('button')!
+    expect(button.disabled).toBe(true)
+    input.value = '  Correct the clock to dusk.  '
+    input.dispatchEvent(new win.Event('input') as unknown as Event)
+    expect(button.disabled).toBe(false)
+    form.dispatchEvent(new win.Event('submit') as unknown as Event)
+    expect(host.sent.at(-1)).toEqual({type:'analyze', mode:'edit', chatId:'chat_abc', instruction:'Correct the clock to dusk.'})
+    expect(button.disabled).toBe(true)
+    host.emitBackend({type:'status',chatId:'chat_abc',status:'error',message:'No edit saved'})
+    expect(input.value.trim()).toBe('Correct the clock to dusk.')
+    host.emitBackend({type:'status',chatId:'chat_abc',status:'ready',message:'Atlas edit saved'})
+    expect(input.value).toBe('')
+    teardown()
+  })
+
   test('mounts, uses ctx.uuid.v4 for init, renders 3 scales, switches chat, and cleans up cleanly', () => {
     const host = createMockHost(win.document as unknown as Document)
     const teardown = setup(host.ctx as unknown as Parameters<typeof setup>[0])

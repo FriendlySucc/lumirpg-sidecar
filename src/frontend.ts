@@ -136,6 +136,9 @@ ${HEALTH_STYLES}
 /* ── Settings ── */
 .la-settings { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid #2a2520; border-radius: 8px; background: #14110e; }
 .la-settings[hidden] { display: none; }
+.la-edit-form { display: grid; min-width: 0; gap: 6px; }
+.la-edit-form textarea { min-width: 0; width: 100%; resize: vertical; padding: .6em; font: inherit; font-size: max(16px, 1em); color: #f0ebe4; background: #0f0d0b; border: 1px solid #675744; border-radius: 6px; }
+.la-edit-form .la-btn { min-height: 44px; justify-self: start; }
 .la-field { display: flex; flex-direction: column; min-width: 0; gap: 3px; font-size: 0.85em; font-weight: 600; color: #8a8078; }
 .la-select { width: 100%; min-width: 0; padding: 4px 6px; border-radius: 5px; border: 1px solid #3a332a; background: #0f0d0b; color: #d4ccc0; font: inherit; font-size: 0.92em; }
 .la-toggles { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -845,7 +848,18 @@ export function setup(ctx: SpindleFrontendContext) {
   reasoningLabel.append(reasoningInput, document.createTextNode('Thinking'))
   const refreshBtn = el('button', 'la-btn', 'Reload')
   toggles.append(enabledLabel, autoLabel, reasoningLabel, refreshBtn)
-  settingsBox.append(connField, toggles)
+  const editForm = el('form', 'la-edit-form')
+  const editLabel = el('label', 'la-field', 'Ask Atlas to make a change')
+  const editInput = el('textarea')
+  editInput.rows = 3
+  editInput.maxLength = 4000
+  editInput.placeholder = 'Correct my position to the east door.'
+  editLabel.append(editInput)
+  const editBtn = el('button', 'la-btn la-btn-primary', 'Apply Atlas edit')
+  editBtn.type = 'submit'
+  const editHelp = el('div', 'la-subtitle', 'Edits this chat’s saved Atlas using the background model. Does not send a chat message.')
+  editForm.append(editLabel, editHelp, editBtn)
+  settingsBox.append(connField, toggles, editForm)
 
   // Banners
   const errorBanner = el('div', 'la-banner la-banner-error')
@@ -1627,6 +1641,8 @@ export function setup(ctx: SpindleFrontendContext) {
     const hasConn = !!state.config.connectionId
     analyzeBtn.disabled = !hasChat || !hasConn || state.busy
     rebuildBtn.disabled = !hasChat || !hasConn || state.busy
+    editInput.disabled = !hasChat || !hasConn || state.busy
+    editBtn.disabled = editInput.disabled || !state.atlas?.analyzedMessageId || state.atlas.stale || !editInput.value.trim()
     cancelBtn.hidden = !state.busy
     settingsBtn.classList.toggle('la-btn-active', state.settingsOpen)
     settingsBtn.setAttribute('aria-expanded', String(state.settingsOpen))
@@ -1866,6 +1882,20 @@ export function setup(ctx: SpindleFrontendContext) {
     renderAll()
   })
 
+  on(editInput, 'input', () => {
+    editBtn.disabled = editInput.disabled || !state.atlas?.analyzedMessageId || state.atlas.stale || !editInput.value.trim()
+  })
+  on(editForm, 'submit', ev => {
+    ev.preventDefault()
+    if (editBtn.disabled || !state.activeChatId) return
+    state.busy = true
+    state.error = null
+    state.statusMessage = 'Requesting Atlas edit…'
+    state.stream = null
+    send({ type: 'analyze', chatId: state.activeChatId, mode: 'edit', instruction: editInput.value.trim() })
+    renderAll()
+  })
+
   on(rebuildBtn, 'click', () => {
     if (!state.activeChatId || state.busy) return
     state.error = null
@@ -2010,6 +2040,7 @@ export function setup(ctx: SpindleFrontendContext) {
       state.statusMessage = msg.message
       state.error = msg.status === 'error' ? msg.message : null
       if (msg.status === 'ready') {
+        if (msg.message.startsWith('Atlas edit saved')) editInput.value = ''
         tab?.setBadge(null)
         if (state.stream && !state.stream.reasoning) state.stream = null
         else if (state.stream) state.thinkingOpen = false
@@ -2036,7 +2067,10 @@ export function setup(ctx: SpindleFrontendContext) {
       state.settingsOpen = false
       detachMessagePanel()
     }
-    if (state.activeChatId !== nextId) state.expandedCards.clear()
+    if (state.activeChatId !== nextId) {
+      state.expandedCards.clear()
+      editInput.value = ''
+    }
     state.activeChatId = nextId
     state.atlas = null
     state.internalState = null

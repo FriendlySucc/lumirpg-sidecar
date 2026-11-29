@@ -8,7 +8,7 @@ import { applyMapDelta } from './map-delta.js'
 import { sameMapZone } from './map-identity.js'
 import { assessGeneration, sameSourceRevision, type GenerationStart } from './generation-policy.js'
 import { buildRebuildPrompt, extractUnifiedDelta, REBUILD_SYSTEM_PROMPT } from './unified-prompt.js'
-import { ANALYZE_SYSTEM_PROMPT, prepareAnalyze, finishAnalyze, turnStart, sameStoryInput, type StoryRevision } from './analyze-turn.js'
+import { ANALYZE_SYSTEM_PROMPT, EDIT_SYSTEM_PROMPT, prepareAtlasEdit, prepareAnalyze, finishAnalyze, turnStart, sameStoryInput, type StoryRevision } from './analyze-turn.js'
 import { encodeStoredState, decodeStoredState, type StoredStateV2 } from './state-storage.js'
 import { prepareSimulationInterceptorResult } from './context-bridge.js'
 import type { PromptMessage } from './prompt.js'
@@ -504,6 +504,7 @@ async function runAnalysis(
   trigger: 'auto' | 'manual',
   origin?: Origin,
   expected?: { messageId: string; generationId: string },
+  editInstruction?: string,
 ): Promise<void> {
   const myEpoch = rt.epoch
   let controller: AbortController | null = null
@@ -573,6 +574,8 @@ async function runAnalysis(
     // Sparseness is NOT a reason to initialize again. A valid previous turn can
     // intentionally have empty sections or layers for the entire story.
     const heavy = mode === 'rebuild' || !record.internalState || !record.state.analyzedMessageId
+    const editing = editInstruction !== undefined
+    if (editing && heavy) throw new Error('Analyze or Rebuild this chat before requesting an Atlas edit.')
     let fullRead = heavy
     let history = await readRecentMessages(rt.chatId, fullRead, expected?.messageId)
     if (!heavy && history.tailMayBePartial && turnStart(history.sources) === 0) {
@@ -586,12 +589,15 @@ async function runAnalysis(
     }
     if (expected && latestSource.id !== expected.messageId) throw new Error('Reply changed before simulation started. Previous state kept.')
     if (trigger === 'auto' && expected && record.processedGenerationId === expected.generationId) return
-    if (!heavy && record.sourceRevision && sameSourceRevision(record.sourceRevision, latestSource)) {
+    if (editing && (!record.sourceRevision || !sameSourceRevision(record.sourceRevision, latestSource))) {
+      throw new Error('Analyze the latest reply or Rebuild before requesting an Atlas edit.')
+    }
+    if (!editing && !heavy && record.sourceRevision && sameSourceRevision(record.sourceRevision, latestSource)) {
       if (trigger === 'manual') emitStatus(rt.userId, rt.chatId, 'ready', 'This reply has already been analyzed; no model call needed.', record.state, effectiveConfig, origin, record.archives, record.internalState)
       return
     }
     const start = heavy ? 0 : turnStart(sources)
-    if (!heavy) {
+    if (!editing && !heavy) {
       const prior = sources[start - 1]
       if (!prior || prior.id !== record.state.analyzedMessageId || (record.sourceRevision && !sameSourceRevision(record.sourceRevision, prior))) {
         await markStale(rt, 'There are unprocessed or changed replies between this turn and the saved Atlas. Use Rebuild to include them; your last Atlas is kept.', origin)
@@ -616,7 +622,7 @@ async function runAnalysis(
     }
     const background = heavy ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined) : null
     if (myEpoch !== rt.epoch || (!expected && rt.generation)) return
-    const update = heavy ? null : prepareAnalyze(messages, baseMap, seedState)
+    const update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy ? null : prepareAnalyze(messages, baseMap, seedState)
     const name = background?.personaName || [...messages].reverse().find(m => m.role === 'user' && m.name)?.name
     const userPrompt = update?.prompt ?? buildRebuildPrompt(messages, baseMap, seedState, name, background?.context)
 
@@ -646,7 +652,7 @@ async function runAnalysis(
       rt.userId,
       rt.chatId,
       'updating',
-      heavy ? `Building the Atlas from the transcript with ${chosen.name}…` : `Checking the newest turn with ${chosen.name}…`,
+      editing ? `Applying your Atlas instruction with ${chosen.name}…` : heavy ? `Building the Atlas from the transcript with ${chosen.name}…` : `Checking the newest turn with ${chosen.name}…`,
       record.state,
       effectiveConfig,
       origin,
@@ -663,7 +669,7 @@ async function runAnalysis(
       ...(effectiveModel ? { model: effectiveModel } : {}),
       userId: rt.userId,
       messages: [
-        { role: 'system' as const, content: heavy ? REBUILD_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT },
+        { role: 'system' as const, content: editing ? EDIT_SYSTEM_PROMPT : heavy ? REBUILD_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT },
         { role: 'user' as const, content: userPrompt },
       ],
       parameters: genParams,
@@ -737,8 +743,8 @@ async function runAnalysis(
       ...patchedAtlas,
       updatedAt: new Date().toISOString(),
       analyzedMessageId: latestSource.id,
-      analyzedMessageCount: history.totalRead,
-      lastTurnChanges: update ? summarizeTurn(seedState, nextInternalState, baseMap, patchedAtlas) : undefined,
+      analyzedMessageCount: editing ? record.state.analyzedMessageCount : history.totalRead,
+      lastTurnChanges: editing ? record.state.lastTurnChanges : update ? summarizeTurn(seedState, nextInternalState, baseMap, patchedAtlas) : undefined,
       stale: false,
       staleReason: '',
     }
@@ -746,22 +752,28 @@ async function runAnalysis(
       ...record,
       state: nextState,
       internalState: nextInternalState,
-      sourceRevision: latestSource,
-      processedGenerationId: expected?.generationId,
+      sourceRevision: editing ? record.sourceRevision : latestSource,
+      processedGenerationId: editing ? record.processedGenerationId : expected?.generationId,
       archives: archiveLayerIfChanged(record, nextState, mode === 'rebuild'),
     }
 
     if (controller.signal.aborted || myEpoch !== rt.epoch) return
-    let latest = await readRecentMessages(rt.chatId, fullRead, latestSource.id)
-    if (!heavy && latest.tailMayBePartial && turnStart(latest.sources) === 0) latest = await readRecentMessages(rt.chatId, true, latestSource.id)
+    let latest = await readRecentMessages(rt.chatId, fullRead, editing ? undefined : latestSource.id)
+    if (!heavy && latest.tailMayBePartial && turnStart(latest.sources) === 0) latest = await readRecentMessages(rt.chatId, true, editing ? undefined : latestSource.id)
     const verifyStart = heavy ? 0 : Math.max(0, turnStart(latest.sources) - 1)
     if (!sameStoryInput(sources.slice(Math.max(0, start - 1)), latest.sources.slice(verifyStart))) {
+      if (editing) throw new Error('The chat changed during the Atlas edit. No edit was saved; check the latest turn and try again.')
       const reason = 'The transcript changed during simulation. Previous Atlas kept; use Rebuild to reconcile.'
       if (record.state.analyzedMessageId) await markStale(rt, reason, origin)
       else emitStatus(rt.userId, rt.chatId, 'error', 'The transcript changed during initialization. Nothing was saved; retry Analyze.', record.state, effectiveConfig, origin)
       return
     }
     if (controller.signal.aborted || myEpoch !== rt.epoch) return
+    if (editing && (rt.generation || noStoryChanges)) {
+      if (rt.generation) throw new Error('RP generation started; Atlas edit was not saved.')
+      emitStatus(rt.userId, rt.chatId, 'ready', 'No Atlas changes applied. Try a more specific instruction.', record.state, effectiveConfig, origin, record.archives, record.internalState)
+      return
+    }
     if (recovery) {
       // Do not touch the checkpoint until the replacement passes storage validation.
       encodeStoredState(nextInternalState)
@@ -796,7 +808,7 @@ async function runAnalysis(
       rt.userId,
       rt.chatId,
       'ready',
-      `${noStoryChanges ? 'Turn checked — no story changes' : heavy ? `Atlas built (${counts})` : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${content.length} JSON chars.`,
+      `${editing ? 'Atlas edit saved' : noStoryChanges ? 'Turn checked — no story changes' : heavy ? `Atlas built (${counts})` : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${content.length} JSON chars.`,
       nextState,
       effectiveConfig,
       origin,
@@ -1199,6 +1211,15 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
     if (msg.type === 'analyze') {
       if (!validId(msg.chatId)) return
       const rt = getRuntime(userId, msg.chatId)
+      if (msg.mode === 'edit') {
+        const instruction = typeof msg.instruction === 'string' ? msg.instruction.trim() : ''
+        if (!instruction || instruction.length > 4000) {
+          emitStatus(userId, msg.chatId, 'error', 'Enter an Atlas instruction between 1 and 4000 characters.', undefined, undefined, origin)
+          return
+        }
+        void enqueue(rt, () => runAnalysis(rt, 'update', 'manual', origin, undefined, instruction))
+        return
+      }
       const mode = msg.mode === 'rebuild' ? 'rebuild' : 'update'
       void enqueue(rt, () => runAnalysis(rt, mode, 'manual', origin))
       return

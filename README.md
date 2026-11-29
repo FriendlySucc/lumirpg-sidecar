@@ -38,6 +38,7 @@ simulation after every reply.
   unambiguous `REVEALED` activation.
 - **Interactive map canvas**: pan, zoom, choose current/archived zones, toggle
   pins/roads/labels, and inspect tiles, occupants and routes.
+- **Direct Atlas edits**: open Settings → Ask Atlas to make a change to request a correction to the current chat's saved state or maps. Use this after the latest reply has been analyzed. The background model applies a validated patch without sending a chat message or advancing the turn counter. This cannot edit the Ledger, preset, or transcript. A later Rebuild can replace corrections that aren't in the story.
 - **Live background progress**: optional reasoning and JSON streaming preview.
 - **Safety**: edits, deletions, swipes, regenerations and changed replies mark
   the simulation stale rather than silently overwriting the wrong turn.

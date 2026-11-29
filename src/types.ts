@@ -163,4 +163,5 @@ export type FrontendToBackendMessage =
   | { type: 'set_reasoning_mode'; reasoningMode: 'inherit' | 'off' }
   | { type: 'set_chat_config'; chatId: string; enabled?: boolean; autoUpdate?: boolean }
   | { type: 'analyze'; chatId: string; mode: 'update' | 'rebuild' }
+  | { type: 'analyze'; chatId: string; mode: 'edit'; instruction: string }
   | { type: 'cancel'; chatId: string }

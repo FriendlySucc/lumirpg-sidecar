@@ -42,14 +42,14 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   }
   await import(`../src/backend.js?triage-workflow=${++sequence}`)
   const until = async (check:()=>boolean) => { for(let i=0;i<250;i++){if(check())return;await Bun.sleep(4)} throw new Error(`No terminal status: ${notices.at(-1)?.message}`) }
-  async function run(mode:'update'|'rebuild'|'auto'='update') {
+  async function run(mode:'update'|'rebuild'|'auto'|'edit'='update', instruction?: string) {
     const n = notices.length
     if(mode === 'auto') {
       const generationId = `g-${rows.at(-1)!.id}`
       const base = {chatId:chat,generationId,generationType:'normal'}
       handlers.get('GENERATION_STARTED')!(base, uid)
       handlers.get('GENERATION_ENDED')!({...base,messageId:rows.at(-1)!.id},uid)
-    } else await frontend({type:'analyze',chatId:chat,mode},uid)
+    } else await frontend({type:'analyze',chatId:chat,mode,instruction},uid)
     await until(()=>notices.slice(n).some(x=>x.type==='status' && ['ready','error','stale'].includes(x.status)))
     return notices.at(-1)!
   }
@@ -81,6 +81,31 @@ test('a settled chat analyzes just the newest exchange against JSON; sparse save
   expect(status.internalState.sections.inv).toBe(legacy().internalState.sections.inv)
   expect(h.files.get(legacyKey)).toEqual(legacy())
   expect(h.files.get(jsonKey)?.schema).toBe(2)
+})
+
+test('direct edits use the sidecar without advancing or writing the RP turn', async()=>{
+  const h = await harness([...old])
+  h.result.next = {statePatch:{world:{user_pos:'By the east door'}},mapPatch:{}}
+  const edited = await h.run('edit','Correct my position to the east door.')
+  expect(edited.status).toBe('ready')
+  expect(edited.message).toContain('Atlas edit saved')
+  expect(h.requests).toHaveLength(1)
+  const data = JSON.parse(h.requests[0].messages[1].content)
+  expect(data.instruction).toBe('Correct my position to the east door.')
+  expect(data.turn).toBeUndefined()
+  expect(h.bgReads).toEqual([])
+  expect(edited.internalState.sections.world).toContain('<ct>28</ct>')
+  expect(edited.internalState.sections.world).toContain('By the east door')
+  expect(edited.state.analyzedMessageId).toBe('a1')
+  expect(h.rows).toEqual(old)
+  expect((await h.run('edit','  ')).status).toBe('error')
+  expect(h.requests).toHaveLength(1)
+  h.result.next = {statePatch:{world:{ct:'100'}},mapPatch:{}}
+  expect((await h.run('edit','Change the turn number.')).status).toBe('error')
+  expect(h.writes).toEqual([jsonKey])
+  h.rows.push(msg('u2','user','I wait.'),msg('a2','assistant','I wait beside the door.'))
+  expect((await h.run('edit','Correct the clock.')).status).toBe('error')
+  expect(h.requests).toHaveLength(2)
 })
 
 test('an empty diff acknowledges the reply once, also after upgrading and restarting', async()=>{
