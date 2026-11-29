@@ -1426,9 +1426,13 @@ var STYLES = `
 .la-inline > summary { cursor: pointer; padding: 0.65em 0.85em; font-weight: 700; overflow-wrap: anywhere; }
 .la-inline > summary:focus-visible { outline: 2px solid #c4973c; outline-offset: -2px; }
 .la-inline > .la-root { height: auto; min-width: 0; max-height: 46dvh; border-radius: 0 0 8px 8px; }
-.la-view-controls { display: flex; flex: none; gap: 0.45em; flex-wrap: wrap; align-items: end; }
-.la-view-controls > .la-field { flex: 1 1 8em; min-width: 0; }
-.la-view-controls > .la-map-controls { flex: 2 1 16em; padding: 0; border: 0; }
+.la-view-controls { display: flex; flex-direction: column; flex: none; gap: 0.45em; max-height: 28dvh; overflow-y: auto; }
+.la-section-grid { display: flex; flex-wrap: wrap; gap: 0.35em; min-width: 0; }
+.la-section-grid .la-section-pick { display: inline-flex; align-items: center; gap: 0.4em; min-height: 2.3em; text-align: left; max-width: 100%; }
+.la-section-grid .la-section-glyph { flex: none; }
+.la-section-grid .la-section-pick[aria-pressed="true"] { border-color: #db9c55; background: #342317; color: #ffe0b2; }
+.la-section-grid .la-section-pick:focus-visible { outline: 2px solid #db9c55; outline-offset: -2px; }
+.la-view-controls > .la-map-controls { padding: 0; }
 .la-inline-content { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
 .la-inline-content > * { flex-shrink: 0; }
 .la-view-controls > [hidden], .la-browser > [hidden] { display: none; }
@@ -2187,33 +2191,29 @@ function setup(ctx) {
   browser.append(mapSection, statesSection, ledgerSection);
   const content = messageMount ? el2("div", "la-inline-content") : root;
   const viewControls = el2("div", "la-view-controls");
-  const viewField = el2("label", "la-field", "View");
-  const viewSelect = el2("select", "la-select");
-  viewSelect.setAttribute("aria-label", "Atlas view");
+  const navigation = el2("nav", "la-section-grid");
+  navigation.setAttribute("aria-label", "Atlas sections");
   const views = { map: mapSection, states: statesSection, ledger: ledgerSection };
   let selectedView = "map";
-  const sectionField = el2("label", "la-field", "Section");
-  const sectionSelect = el2("select", "la-select");
-  sectionSelect.setAttribute("aria-label", "State section");
+  const viewButtons = new Map;
   if (messageMount) {
-    for (const [value, label] of [["map", "Map"], ["states", "Internal States"], ["ledger", "Ledger"]]) {
-      const option = el2("option", undefined, label);
-      option.value = value;
-      viewSelect.append(option);
+    const choices = [
+      ...STATE_SECTIONS.slice(0, 3),
+      { id: "map", label: "Atlas Map", icon: "\uD83D\uDDFA" },
+      ...STATE_SECTIONS.slice(3),
+      { id: "ledger", label: "Ledger", icon: "\uD83D\uDCD2" }
+    ];
+    for (const { id, label, icon } of choices) {
+      const button = el2("button", "la-btn la-section-pick");
+      button.type = "button";
+      button.dataset.view = id;
+      const glyph = el2("span", "la-section-glyph", icon);
+      glyph.setAttribute("aria-hidden", "true");
+      button.append(glyph, el2("span", undefined, label));
+      navigation.append(button);
+      viewButtons.set(id, button);
     }
-    for (const category of CATEGORIES) {
-      const group = el2("optgroup");
-      group.label = category;
-      for (const section of STATE_SECTIONS.filter((s) => s.category === category)) {
-        const option = el2("option", undefined, section.label);
-        option.value = section.id;
-        group.append(option);
-      }
-      sectionSelect.append(group);
-    }
-    viewField.append(viewSelect);
-    sectionField.append(sectionSelect);
-    viewControls.append(viewField, sectionField, mapControls);
+    viewControls.append(navigation, mapControls);
     root.append(viewControls, content);
   }
   content.append(header, settingsBox, errorBanner, staleBanner, thinkingBox, browser);
@@ -2755,9 +2755,9 @@ ${state.stream.outputTail}`;
     roadsToggle.classList.toggle("la-btn-active", state.showRoads);
     labelsToggle.classList.toggle("la-btn-active", state.showLabels);
     if (messageMount) {
-      viewSelect.value = selectedView;
-      sectionSelect.value = state.stateSection;
-      sectionField.hidden = selectedView !== "states";
+      const active = selectedView === "states" ? state.stateSection : selectedView;
+      for (const [id, button] of viewButtons)
+        button.setAttribute("aria-pressed", String(id === active));
       mapControls.hidden = selectedView !== "map";
       for (const [key, panel] of Object.entries(views))
         panel.hidden = key !== selectedView;
@@ -2825,22 +2825,16 @@ ${state.stream.outputTail}`;
     renderSidebar();
     renderStateContent();
   });
-  if (messageMount) {
-    on(viewSelect, "change", () => {
-      const picked = viewSelect.value;
-      if (picked !== "map" && picked !== "states" && picked !== "ledger")
-        return;
-      selectedView = picked;
+  for (const [id, button] of viewButtons) {
+    on(button, "click", () => {
+      if (id === "map" || id === "ledger")
+        selectedView = id;
+      else {
+        selectedView = "states";
+        state.stateSection = id;
+      }
       content.scrollTop = 0;
       renderAll();
-    });
-    on(sectionSelect, "change", () => {
-      const picked = STATE_SECTIONS.find((section) => section.id === sectionSelect.value);
-      if (!picked)
-        return;
-      state.stateSection = picked.id;
-      content.scrollTop = 0;
-      renderStateContent();
     });
   }
   on(zoneSelect, "change", () => {

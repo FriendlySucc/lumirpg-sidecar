@@ -306,24 +306,24 @@ describe('LumiAtlas frontend host lifecycle', () => {
     panel.querySelector('summary')!.click()
     expect(panel.open).toBe(true)
     expect(panel.textContent).toContain('Analyze')
-    const view = panel.querySelector('[aria-label="Atlas view"]') as HTMLSelectElement
-    const section = panel.querySelector('[aria-label="State section"]') as HTMLSelectElement
+    const nav = panel.querySelector('[aria-label="Atlas sections"]')!
+    const pick = (id: string) => nav.querySelector<HTMLButtonElement>(`button[data-view="${id}"]`)!
     const panels = Array.from(panel.querySelectorAll<HTMLElement>('.la-browser > .la-section'))
+    expect(nav).not.toBeNull()
+    expect(nav.querySelectorAll('button')).toHaveLength(20)
+    expect(pick('map').getAttribute('aria-pressed')).toBe('true')
     expect(panels.map(p => p.hidden)).toEqual([false, true, true])
-    view.value = 'states'
-    view.dispatchEvent(new win.Event('change') as unknown as Event)
+    pick('inv').click()
+    expect(pick('inv').getAttribute('aria-pressed')).toBe('true')
+    expect(pick('map').getAttribute('aria-pressed')).toBe('false')
     expect(panels.map(p => p.hidden)).toEqual([true, false, true])
-    expect(section.closest('label')?.hidden).toBe(false)
-    section.value = 'inv'
-    section.dispatchEvent(new win.Event('change') as unknown as Event)
-    expect(section.value).toBe('inv')
-    view.value = 'ledger'
-    view.dispatchEvent(new win.Event('change') as unknown as Event)
+    expect(panel.querySelector<HTMLElement>('.la-map-controls')?.hidden).toBe(true)
+    pick('ledger').click()
     expect(panels.map(p => p.hidden)).toEqual([true, true, false])
-    expect(section.closest('label')?.hidden).toBe(true)
-    view.value = 'states'
-    view.dispatchEvent(new win.Event('change') as unknown as Event)
-    expect(section.value).toBe('inv')
+    pick('map').click()
+    expect(panel.querySelector<HTMLElement>('.la-map-controls')?.hidden).toBe(false)
+    pick('inv').click()
+    expect(pick('inv').getAttribute('aria-pressed')).toBe('true')
     latest = 'next'
     host.emitEvent('CHARACTER_MESSAGE_RENDERED', {})
     expect(first.querySelector('details')).toBeNull()
