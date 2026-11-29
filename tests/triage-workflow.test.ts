@@ -122,13 +122,13 @@ test('Rebuild includes older visible transcript and background; the next Analyze
 
 test('Rebuild replaces a redrawn zone without archiving a duplicate, but preserves different zones', async()=>{
   const h = await harness(old, {})
-  const result = (id: string, name: string, rooms: string[]) => ({statePatch:{}, mapPatch:{local:{id, name,
+  const result = (id: string, name: string, rooms: string[]) => ({statePatch:{}, mapPatch:{local:{id, name, currentTileId:`${id}_0`,
     tiles:rooms.map((name, i) => ({id:`${id}_${i}`, name, x:i*15, y:0, w:15, h:15}))}}})
   h.result.next = result('dock', 'Harbor', ['East Pier', 'Ferry Steps'])
   expect((await h.run('rebuild')).status).toBe('ready')
-  h.result.next = result('market', 'Market', ['East Bridge', 'Food Court'])
+  h.result.next = result('market', 'Kabuki Market & Roundabout', ['East Bridge', 'Food Court', 'Upper Walkway', 'South Steps'])
   expect((await h.run('rebuild')).archives.local.map((layer:Bag)=>layer.id)).toEqual(['dock'])
-  h.result.next = result('market_redraw', ' MARKET ', ['Food Court', 'East Bridge', 'West Gate'])
+  h.result.next = result('market_redraw', 'Kabuki Market — Hardware & Roundabout Tiers', ['Kabuki Market East Bridge', 'Food Court', 'Upper Walkway', 'West Gate'])
   const rebuilt = await h.run('rebuild')
   expect(rebuilt.state.maps.local.id).toBe('market_redraw')
   expect(rebuilt.archives.local.map((layer:Bag)=>layer.id)).toEqual(['dock'])

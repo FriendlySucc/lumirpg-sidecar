@@ -328,14 +328,26 @@ function sameMapZone(a, b) {
   if (a.id === b.id)
     return true;
   const name = label(a.name);
-  if (!name || name !== label(b.name))
+  const otherName = label(b.name);
+  if (!name || !otherName)
     return false;
   const anchors = (layer) => new Set(layer.tiles.map((tile) => label(tile.name)).filter(Boolean));
   const left = anchors(a), right = anchors(b);
   const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
-  if (!smaller.size || smaller.size === 1 && larger.size !== 1)
+  if (name === otherName && smaller.size && (smaller.size > 1 || larger.size === 1) && [...smaller].every((anchor) => larger.has(anchor)))
+    return true;
+  if (a.scale !== "local")
     return false;
-  return [...smaller].every((anchor) => larger.has(anchor));
+  const words = (text) => text.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const aWords = words(name), bWords = words(otherName);
+  const prefix = aWords.filter((_, i) => aWords.slice(0, i + 1).every((word, j) => word === bWords[j])).join(" ");
+  if (prefix.split(" ").length < 2)
+    return false;
+  const focus = (layer) => words(label(layer.tiles.find((tile) => tile.id === layer.currentTileId)?.name ?? "")).join(" ");
+  const leftFocus = focus(a), rightFocus = focus(b);
+  if (!leftFocus || !rightFocus || leftFocus !== rightFocus && leftFocus !== `${prefix} ${rightFocus}` && rightFocus !== `${prefix} ${leftFocus}`)
+    return false;
+  return [...smaller].filter((anchor) => larger.has(anchor) && ![leftFocus, rightFocus].includes(words(anchor).join(" "))).length >= 2;
 }
 
 // src/state-renderer.ts
