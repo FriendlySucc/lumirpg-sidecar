@@ -274,33 +274,51 @@ describe('LumiAtlas frontend host lifecycle', () => {
     win.close()
   })
 
-  test('opens the full Atlas directly under responses and removes it on teardown', () => {
+  test('only the newest message owns the Atlas, including late mount and chat switches', async () => {
     const doc = win.document as unknown as Document
     const host = createMockHost(doc)
-    const chat = doc.createElement('div')
-    const response = doc.createElement('article')
-    const slot = doc.createElement('div')
-    chat.append(response, slot)
-    doc.body.append(chat)
-    const points: string[] = []
-    const ctx = { ...host.ctx, ui: { ...host.ctx.ui, mount(point: string) { points.push(point); return slot } } }
+    const bubbles = new Map<string, Element>()
+    const addBubble = (id: string) => {
+      const bubble = doc.createElement('article')
+      const footer = doc.createElement('span')
+      footer.dataset.spindleMount = 'message_footer'
+      bubble.append(doc.createElement('p'), footer)
+      bubbles.set(id, bubble)
+      doc.body.append(bubble)
+      return footer
+    }
+    const first = addBubble('first')
+    let latest: string | null = 'first'
+    const ctx = { ...host.ctx, messages: { getLatestMessageId: () => latest }, dom: {
+      ...host.ctx.dom,
+      findMessageElement: (id: string) => bubbles.get(id) ?? null,
+      inject: (target: Element, _html: string, position: InsertPosition) => {
+        const wrapper = doc.createElement('div')
+        target.insertAdjacentElement(position, wrapper)
+        return wrapper
+      },
+      uninject: (node: Element) => node.remove(),
+    } }
     const teardown = setup(ctx as unknown as Parameters<typeof setup>[0])
-    expect(points).toEqual(['chat_stream_after'])
-    expect(slot.previousElementSibling).toBe(response)
-    const panel = slot.querySelector('details')!
+    const panel = first.querySelector('details')!
+    expect(panel).not.toBeNull()
     expect(panel.open).toBe(false)
     panel.querySelector('summary')!.click()
     expect(panel.open).toBe(true)
-    expect(panel.querySelector('.la-root')).not.toBeNull()
     expect(panel.textContent).toContain('Analyze')
-    expect(panel.textContent).toContain('Ledger')
-    expect(host.tabRoot.childElementCount).toBe(0)
+    latest = 'next'
+    host.emitEvent('CHARACTER_MESSAGE_RENDERED', {})
+    expect(first.querySelector('details')).toBeNull()
+    const next = addBubble('next')
+    await win.happyDOM.waitUntilComplete()
+    expect(next.querySelector('details')).toBe(panel)
+    expect(doc.querySelectorAll('.la-inline')).toHaveLength(1)
+    latest = null
     host.emitEvent('CHAT_SWITCHED', { chatId: 'chat_other' })
     expect(panel.open).toBe(false)
-    host.emitEvent('CHAT_SWITCHED', { chatId: null })
-    expect(panel.hidden).toBe(true)
+    expect(next.childElementCount).toBe(0)
     teardown()
-    expect(slot.childElementCount).toBe(0)
+    expect(doc.querySelector('.la-inline')).toBeNull()
     expect(host.listenerCount()).toBe(0)
   })
 

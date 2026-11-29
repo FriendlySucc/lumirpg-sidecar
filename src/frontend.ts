@@ -39,10 +39,10 @@ const STYLES = `
   background: #0f0d0b;
 }
 .la-root * { box-sizing: border-box; }
-.la-inline { min-width: 0; margin: 0.5em 0 0.75em; border: 1px solid #3a332a; border-radius: 8px; background: #0f0d0b; color: #e8e4df; font: inherit; }
+.la-inline { min-width: 0; max-width: 100%; white-space: normal; margin: 0.5em 0 0.75em; border: 1px solid #3a332a; border-radius: 8px; background: #0f0d0b; color: #e8e4df; font: inherit; }
 .la-inline > summary { cursor: pointer; padding: 0.65em 0.85em; font-weight: 700; overflow-wrap: anywhere; }
 .la-inline > summary:focus-visible { outline: 2px solid #c4973c; outline-offset: -2px; }
-.la-inline > .la-root { height: auto; min-width: 0; border-radius: 0 0 8px 8px; }
+.la-inline > .la-root { height: auto; min-width: 0; max-height: 46dvh; overflow-y: auto; overscroll-behavior-y: contain; border-radius: 0 0 8px 8px; }
 
 /* ── Header ── */
 .la-header {
@@ -644,10 +644,10 @@ export function setup(ctx: SpindleFrontendContext) {
   let pendingRequestId: string | null = null
   const cleanups: Array<() => void> = []
 
-  // Spindle owns attachment and reattachment of this mount across chat views.
-  let inlineMount: Element | undefined
-  try { inlineMount = ctx.ui.mount?.('chat_stream_after') } catch { /* Older hosts use the drawer. */ }
-  const tab = inlineMount ? undefined : ctx.ui.registerDrawerTab({
+  const messageMount = typeof ctx.messages?.getLatestMessageId === 'function' &&
+    typeof ctx.dom.findMessageElement === 'function' && typeof ctx.dom.inject === 'function' &&
+    typeof ctx.dom.uninject === 'function'
+  const tab = messageMount ? undefined : ctx.ui.registerDrawerTab({
     id: 'atlas',
     title: 'LumiAtlas',
     shortName: 'Atlas',
@@ -853,12 +853,45 @@ export function setup(ctx: SpindleFrontendContext) {
   root.append(header, settingsBox, errorBanner, staleBanner, thinkingBox, browser)
   let inline: HTMLDetailsElement | undefined
   const summary = el('summary', undefined, 'LumiAtlas')
-  if (inlineMount) {
+  if (messageMount) {
     inline = el('details', 'la-inline')
     inline.append(summary, root)
-    inlineMount.append(inline)
   } else {
     tab?.root.replaceChildren(root)
+  }
+
+  let attachedId: string | null = null
+  let wrapper: Element | undefined
+  function detachMessagePanel(): void {
+    if (wrapper) ctx.dom.uninject(wrapper)
+    wrapper = undefined
+    attachedId = null
+  }
+  function syncMessagePanel(): void {
+    if (!inline || state.destroyed) return
+    const latest = state.activeChatId && ctx.getActiveChat().chatId === state.activeChatId
+      ? ctx.messages.getLatestMessageId() : null
+    if (latest === attachedId) return
+    detachMessagePanel()
+    if (!latest) return
+    const bubble = ctx.dom.findMessageElement(latest)
+    if (!bubble?.isConnected) return
+    // Use the footer within this specific bubble. Keep the injection inside
+    // its virtual row so Lumiverse can measure it and replay it on remount.
+    const footer = bubble.querySelector('[data-spindle-mount="message_footer"]')
+    wrapper = ctx.dom.inject(footer ?? bubble, '', 'beforeend')
+    wrapper.append(inline)
+    attachedId = latest
+  }
+  if (inline) {
+    // Render events catch a new logical newest ID; the observer catches a
+    // virtual row arriving after that event, or a chat initially loading.
+    for (const event of ['MESSAGE_SENT', 'USER_MESSAGE_RENDERED', 'CHARACTER_MESSAGE_RENDERED', 'MESSAGE_DELETED']) {
+      cleanups.push(ctx.events.on(event, syncMessagePanel))
+    }
+    const observer = new window.MutationObserver(syncMessagePanel)
+    observer.observe(document.body, {childList: true, subtree: true})
+    cleanups.push(() => observer.disconnect(), detachMessagePanel)
   }
 
   // ── Helpers ──
@@ -1599,7 +1632,10 @@ export function setup(ctx: SpindleFrontendContext) {
   const unsubChat = ctx.events.on('CHAT_SWITCHED', (payload: unknown) => {
     const nextId = payload && typeof payload === 'object' && typeof (payload as Record<string, unknown>).chatId === 'string'
       ? ((payload as Record<string, unknown>).chatId as string) : null
-    if (inline && state.activeChatId !== nextId) inline.open = false
+    if (inline && state.activeChatId !== nextId) {
+      inline.open = false
+      detachMessagePanel()
+    }
     state.activeChatId = nextId
     state.atlas = null
     state.internalState = null
@@ -1624,6 +1660,7 @@ export function setup(ctx: SpindleFrontendContext) {
 
   renderAll()
   requestInit()
+  syncMessagePanel()
 
   return () => {
     state.destroyed = true
