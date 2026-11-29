@@ -1,5 +1,4 @@
 import {
-  cleanText,
   computeViewBox,
   connectorSegment,
   defaultPinColor,
@@ -49,17 +48,22 @@ const STYLES = `
 .la-hud-identity { min-width: 0; }
 .la-hud-identity strong { display: block; color: #ffedca; font: 700 1.33em/1.25 Georgia, serif; }
 .la-hud-label { display: block; font-size: .86em; letter-spacing: .075em; text-transform: uppercase; color: #d8bc8d; }
-.la-hud-panels { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 11em),1fr)); gap: .5em; }
+.la-hud-panels { display: grid; gap: .4em; }
+.la-hud-condition { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.la-hud-condition-row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: .55em; }
+.la-hud-scene { margin-top: .4em; }
+.la-hud-scene > summary { cursor: pointer; color: #d8bc8d; }
+.la-hud-scene > dl { grid-template-columns: repeat(auto-fit,minmax(min(100%, 16em),1fr)); }
 .la-hud-panel { min-width: 0; padding: .55em .65em; border: 1px solid #4c4f3d; border-radius: 8px; background: #1b201b; }
 .la-hud-panel strong { display: block; color: #e6e8cb; }
 .la-hud-world-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 8em),1fr)); gap: .35em; margin: .4em 0 0; }
 .la-hud-world-fields > div { min-width: 0; padding: .3em .5em; border-radius: 5px; background: #252d25; }
 .la-hud-world-fields dd { margin: 0; color: #f0ebd7; }
 .la-hud-world-fields > [data-world="loc"] { grid-column: 1 / -1; }
-.la-hud-minimap { display: block; width: 100%; margin-top: .4em; padding: .25em; border: 1px solid #5a624d; border-radius: 6px; background: #161e1c; color: #d7e3cd; cursor: pointer; }
-.la-hud-minimap svg { display: block; width: 100%; height: 4.8em; }
+.la-hud-minimap { display: block; flex: 0 1 7em; min-width: 0; margin-inline-start: auto; padding: .2em; border: 1px solid #5a624d; border-radius: 6px; background: #161e1c; color: #d7e3cd; cursor: pointer; }
+.la-hud-minimap svg { display: block; width: 100%; height: 2.55em; }
 .la-quick-actions { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,6.5em),1fr)); gap: .35em; }
-.la-quick-actions button { min-height: 3.1em; display: grid; place-content: center; gap: .1em; background: #282c23; border-color: #60543c; }
+.la-quick-actions button { min-height: 2.75em; display: flex; align-items: center; justify-content: center; gap: .35em; flex-wrap: wrap; background: #282c23; border-color: #60543c; }
 .la-quick-actions button[aria-expanded="true"] { background: #463720; color: #fff0c7; border-color: #e0b975; }
 .la-hud-action-icon { font-size: 1.2em; line-height: 1.15; }
 .la-quick-recap { color: #d6e5c8; }
@@ -1005,10 +1009,16 @@ export function setup(ctx: SpindleFrontendContext) {
   const hudHealth = el('div', 'la-hud-panel')
   const hudCondition = el('strong', 'la-hud-condition')
   const hudResources = el('div', 'la-hud-resources')
-  hudHealth.append(el('span', 'la-hud-label', 'Condition'), hudCondition, hudResources)
+  const hudConditionRow = el('div', 'la-hud-condition-row')
+  hudConditionRow.append(el('span', 'la-hud-label', 'Condition'), hudCondition)
+  hudHealth.append(hudConditionRow, hudResources)
   const hudLocation = el('section', 'la-hud-panel')
   hudLocation.setAttribute('aria-label', 'World status')
   const hudWorld = el('dl', 'la-hud-world-fields')
+  const hudScene = el('details', 'la-hud-scene')
+  const hudSceneFields = el('dl', 'la-hud-world-fields')
+  hudScene.append(el('summary', undefined, 'Scene details'), hudSceneFields)
+  hudScene.hidden = true
   const worldFields = [
     ['loc', 'Location'], ['time', 'Time'], ['date', 'Date'], ['ct', 'Turn'],
     ['weather', 'Weather'], ['room', 'Scene'], ['user_pos', 'Position'],
@@ -1019,13 +1029,16 @@ export function setup(ctx: SpindleFrontendContext) {
     row.dataset.world = tag
     const value = el('dd')
     row.append(el('dt', 'la-hud-label', label), value)
-    hudWorld.append(row)
-    return {tag, row, value}
+    const scene = ['room', 'pacing', 'audio', 'entries', 'obstacles'].includes(tag)
+    const grid = scene ? hudSceneFields : hudWorld
+    grid.append(row)
+    return {tag, row, value, scene}
   })
   const hudMap = el('button', 'la-hud-minimap')
   hudMap.type = 'button'
   hudMap.setAttribute('aria-label', 'Open local map')
-  hudLocation.append(el('strong', undefined, 'World Status'), hudWorld, hudMap)
+  hudLocation.append(el('strong', undefined, 'World Status'), hudWorld, hudScene)
+  hudHead.append(hudMap)
   hudPanels.append(hudHealth, hudLocation)
   let hudMapLayer: MapLayer | undefined
   function renderHudMap(layer: MapLayer | undefined): void {
@@ -1558,7 +1571,9 @@ export function setup(ctx: SpindleFrontendContext) {
         row.hidden = !text && !['loc', 'time', 'date', 'ct'].includes(tag)
         value.textContent = text || 'Not recorded'
       }
-      hudCondition.textContent = condition ? cleanText(condition, 140) : 'Not recorded'
+      hudScene.hidden = !hudWorldValues.some(field => field.scene && !field.row.hidden)
+      if (hudScene.hidden) hudScene.open = false
+      hudCondition.textContent = condition || 'Not recorded'
       hudResources.replaceChildren()
       for (const [key, label] of [['HP','Health'], ['MP','Mana'], ['Stamina','Stamina']] as const) {
         // Meters require an explicit current/max pair; prose or a number alone is not a stat.
@@ -1986,6 +2001,7 @@ export function setup(ctx: SpindleFrontendContext) {
       ? ((payload as Record<string, unknown>).chatId as string) : null
     if (inline && state.activeChatId !== nextId) {
       inline.open = false
+      hudScene.open = false
       quickMode = false
       selectedView = 'map'
       state.settingsOpen = false

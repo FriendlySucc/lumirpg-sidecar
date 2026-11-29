@@ -300,7 +300,7 @@ describe('LumiAtlas frontend host lifecycle', () => {
       uninject: (node: Element) => node.remove(),
     } }
     const teardown = setup(ctx as unknown as Parameters<typeof setup>[0])
-    const panel = first.querySelector('details')!
+    const panel = first.querySelector<HTMLDetailsElement>('.la-inline')!
     expect(panel).not.toBeNull()
     expect(panel.open).toBe(false)
     const hud = first.querySelector<HTMLElement>('[aria-label="Atlas quick status"]')!
@@ -355,6 +355,15 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(hud.querySelector('.la-hud-identity')?.textContent).toContain('Kris')
     expect(hud.querySelector('.la-hud-condition')?.textContent).toContain('Bruised ribs')
     const worldPanel = hud.querySelector('[aria-label="World status"]')!
+    const sceneDetails = worldPanel.querySelector<HTMLDetailsElement>('details')!
+    expect(sceneDetails.open).toBe(false)
+    expect(sceneDetails.querySelector('[data-world="room"] dd')?.textContent).toBe('Gatehouse')
+    expect(sceneDetails.querySelector('[data-world="time"]')).toBeNull()
+    sceneDetails.querySelector('summary')!.click()
+    expect(sceneDetails.open).toBe(true)
+    sceneDetails.querySelector('summary')!.click()
+    expect(sceneDetails.open).toBe(false)
+    expect(panel.open).toBe(true)
     expect(worldPanel.querySelector('[data-world="loc"] dd')?.textContent).toBe('East Bridge & Market')
     for (const [key, value] of Object.entries({time: '21:15', date: '17 November', ct: '28', weather: 'Light rain', room: 'Gatehouse', user_pos: 'By the gate', pacing: 'Downtime'})) {
       expect(worldPanel.querySelector(`[data-world="${key}"] dd`)?.textContent).toBe(value)
@@ -376,10 +385,10 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(pick('inv').getAttribute('aria-pressed')).toBe('true')
     latest = 'next'
     host.emitEvent('CHARACTER_MESSAGE_RENDERED', {})
-    expect(first.querySelector('details')).toBeNull()
+    expect(first.querySelector('.la-inline')).toBeNull()
     const next = addBubble('next')
     await win.happyDOM.waitUntilComplete()
-    expect(next.querySelector('details')).toBe(panel)
+    expect(next.querySelector('.la-inline')).toBe(panel)
     expect(doc.querySelectorAll('.la-inline')).toHaveLength(1)
     latest = null
     host.emitEvent('CHAT_SWITCHED', { chatId: 'chat_other' })
