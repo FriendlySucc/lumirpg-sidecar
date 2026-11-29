@@ -321,6 +321,11 @@ const STYLES = `
 .la-inv-item:hover { border-color: #a9dca0; }
 .la-inv-item[aria-pressed='true'] { border-color: #c4eeac; background: #30422f; box-shadow: inset 0 0 0 1px #c4eeac; }
 .la-inv-item:focus-visible { outline: 2px solid #f0cf80; outline-offset: 2px; }
+.la-trait-grid .la-inv-item { background: linear-gradient(150deg, #362945, #201a29); border-color: #635173; }
+.la-trait-grid .la-inv-item[aria-pressed='true'] { background: #49365e; border-color: #d6b7ff; box-shadow: inset 0 0 0 1px #d6b7ff; }
+.la-trait-grid + .la-inv-inspector { border-inline-start-color: #d6b7ff; }
+.la-trait-effect { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.35em 0.6em; padding-top: 0.25em; color: #efe3fa; overflow-wrap: anywhere; }
+.la-trait-effect-label { color: #d6b7ff; border: 1px solid #635173; background: #362945; border-radius: 999px; padding-inline: 0.6em; }
 .la-inv-glyph { font-size: 1.5em; line-height: 1.15; }
 .la-inv-quantity { font-variant-numeric: tabular-nums; color: #dbedbb; }
 .la-inv-item-main { flex-basis: 100%; font-weight: 600; text-align: start; overflow-wrap: anywhere; }

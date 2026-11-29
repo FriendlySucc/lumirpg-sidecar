@@ -1150,12 +1150,17 @@ function renderInventory(root: Element, container: HTMLElement, selection: Set<s
     const box = el('div', 'la-flat-panel')
     box.append(el('div', 'la-flat-badge', `${icon} ${label}`))
     const entries = splitTopLevel(val)
-    if (tag === 'inv') {
+    const isTrait = tag === 'titles'
+    if (tag === 'inv' || isTrait) {
       // Keep a prose-only fallback when the legacy field cannot be split.
       if (!entries.length) { box.append(el('div', 'la-flat-text', val)); container.append(box); continue }
-      const currency = entries.filter(entry => CURRENCY_RE.test(entry))
-      const items = entries.filter(entry => !CURRENCY_RE.test(entry)).map(parseItemEntry)
-      items.sort((a, b) => Number(Boolean(a.detail)) - Number(Boolean(b.detail)) || a.main.localeCompare(b.main))
+      const currency = isTrait ? [] : entries.filter(entry => CURRENCY_RE.test(entry))
+      const items = entries.filter(entry => isTrait || !CURRENCY_RE.test(entry)).map(entry => {
+        if (!isTrait) return parseItemEntry(entry)
+        const match = entry.match(/^([^(]+?)\s*\(([\s\S]+)\)\s*$/)
+        return {main: match?.[1].trim() ?? entry, detail: match?.[2].trim() ?? '', subItems: []}
+      })
+      if (!isTrait) items.sort((a, b) => Number(Boolean(a.detail)) - Number(Boolean(b.detail)) || a.main.localeCompare(b.main))
       if (currency.length) {
         const wallet = el('div', 'la-inv-currency-row')
         wallet.append(el('strong', 'la-inv-wallet-label', 'Wallet'))
@@ -1163,25 +1168,26 @@ function renderInventory(root: Element, container: HTMLElement, selection: Set<s
         box.append(wallet)
       }
       if (items.length) {
-        const grid = el('div', 'la-inv-grid')
+        const grid = el('div', isTrait ? 'la-inv-grid la-trait-grid' : 'la-inv-grid')
         grid.setAttribute('role', 'group')
-        grid.setAttribute('aria-label', 'Backpack slots')
+        grid.setAttribute('aria-label', isTrait ? 'Trait slots' : 'Backpack slots')
         const inspector = el('div', 'la-inv-inspector')
         inspector.setAttribute('role', 'region')
-        inspector.setAttribute('aria-label', 'Item details')
+        inspector.setAttribute('aria-label', isTrait ? 'Trait details' : 'Item details')
+        const keyPrefix = isTrait ? 'trait-slot:' : 'inventory-slot:'
         let active: HTMLButtonElement | undefined
         const occurrences = new Map<string, number>()
         for (const item of items) {
           const count = occurrences.get(item.main) ?? 0
           occurrences.set(item.main, count + 1)
-          const key = `inventory-slot:${JSON.stringify([item.main, count])}`
-          const stack = item.main.match(/^(.+?)\s+[×x]([1-9]\d*)$/i)
+          const key = `${keyPrefix}${JSON.stringify([item.main, count])}`
+          const stack = isTrait ? null : item.main.match(/^(.+?)\s+[×x]([1-9]\d*)$/i)
           const name = stack?.[1] ?? item.main
           const slot = el('button', 'la-inv-item')
           slot.type = 'button'
           slot.setAttribute('aria-pressed', 'false')
           if (stack) slot.setAttribute('aria-label', item.main)
-          const glyph = el('span', 'la-inv-glyph', itemGlyph(name, item.subItems.length > 0))
+          const glyph = el('span', 'la-inv-glyph', isTrait ? (/^(?:Buff|Effect|Modifier|Bonus)\s*:/i.test(item.detail) ? '✦' : '🏷️') : itemGlyph(name, item.subItems.length > 0))
           glyph.setAttribute('aria-hidden', 'true')
           slot.append(glyph, el('span', 'la-inv-item-main', name))
           if (stack) slot.append(el('span', 'la-inv-quantity', `×${stack[2]}`))
@@ -1190,22 +1196,29 @@ function renderInventory(root: Element, container: HTMLElement, selection: Set<s
             slot.setAttribute('aria-pressed', 'true')
             active = slot
             inspector.replaceChildren(el('strong', 'la-inv-inspector-title', item.main))
-            if (item.detail) inspector.append(el('div', 'la-inv-item-detail', item.detail))
+            if (item.detail) {
+              const effect = isTrait ? item.detail.match(/^(Buff|Effect|Modifier|Bonus)\s*:\s*([\s\S]+)$/i) : null
+              if (effect) {
+                const row = el('div', 'la-trait-effect')
+                row.append(el('strong', 'la-trait-effect-label', effect[1]), el('span', undefined, effect[2]))
+                inspector.append(row)
+              } else inspector.append(el('div', 'la-inv-item-detail', item.detail))
+            }
             if (item.subItems.length) {
               const list = el('ul', 'la-inv-sublist')
               for (const entry of item.subItems) list.append(el('li', undefined, entry))
               inspector.append(list)
-            } else if (!item.detail) inspector.append(el('div', 'la-inv-item-detail', 'No additional details recorded.'))
+            } else if (!item.detail) inspector.append(el('div', 'la-inv-item-detail', isTrait ? 'No effect recorded.' : 'No additional details recorded.'))
           }
           slot.addEventListener('click', () => {
-            for (const current of selection) if (current.startsWith('inventory-slot:')) selection.delete(current)
+            for (const current of selection) if (current.startsWith(keyPrefix)) selection.delete(current)
             selection.add(key)
             inspect()
           })
           if (selection.has(key)) inspect()
           grid.append(slot)
         }
-        if (!active) inspector.append(el('div', 'la-inv-item-detail', 'Select an item to inspect it.'))
+        if (!active) inspector.append(el('div', 'la-inv-item-detail', isTrait ? 'Select a trait to inspect its details.' : 'Select an item to inspect it.'))
         box.append(grid, inspector)
       }
     } else {

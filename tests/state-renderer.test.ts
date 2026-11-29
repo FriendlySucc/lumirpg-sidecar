@@ -120,9 +120,9 @@ describe('native Vexa GFX state renderers', () => {
     expect(invEl.textContent).toContain('TRAITS')
     expect(invEl.textContent).toContain('STATUS')
     expect(invEl.querySelector('.la-inv-currency')?.textContent).toContain('41 eddies')
-    const itemMains = Array.from(invEl.querySelectorAll('.la-inv-item-main')).map((n) => n.textContent)
+    const itemMains = Array.from(invEl.querySelectorAll('[aria-label="Backpack slots"] .la-inv-item-main')).map((n) => n.textContent)
     expect(itemMains).toEqual(['Apt 3C keycard', 'canvas tote', 'scratched agent'])
-    const slots = Array.from(invEl.querySelectorAll<HTMLButtonElement>('.la-inv-item'))
+    const slots = Array.from(invEl.querySelectorAll<HTMLButtonElement>('[aria-label="Backpack slots"] .la-inv-item'))
     expect(slots).toHaveLength(3)
     expect(invEl.querySelectorAll('.la-inv-sublist li')).toHaveLength(0)
     slots[1].click()
@@ -139,7 +139,17 @@ describe('native Vexa GFX state renderers', () => {
     const wallet = render('inv', '<state:inv><inv>15 gold</inv></state:inv>')
     expect(wallet.querySelector('.la-inv-currency')?.textContent).toContain('15 gold')
     expect(wallet.querySelector('.la-inv-item')).toBeNull()
-    expect(invEl.querySelectorAll('.la-inv-chip').length).toBe(4)
+    const traits = invEl.querySelector('[aria-label="Trait slots"]')!
+    expect(traits.querySelectorAll('button')).toHaveLength(2)
+    expect(invEl.querySelectorAll('.la-inv-chip')).toHaveLength(2)
+    const effects = render('inv', '<state:inv><titles>Night Scout (Buff: +2 Perception; Duration: while outdoors), Local Hero</titles></state:inv>')
+    const traitSlots = Array.from(effects.querySelectorAll<HTMLButtonElement>('[aria-label="Trait slots"] button'))
+    traitSlots[0].click()
+    expect(effects.querySelector('[aria-label="Trait details"]')?.textContent).toContain('+2 Perception')
+    expect(effects.querySelector('[aria-label="Trait details"]')?.textContent).toContain('while outdoors')
+    traitSlots[1].click()
+    expect(effects.querySelector('[aria-label="Trait details"]')?.textContent).toContain('No effect recorded.')
+    expect(effects.textContent).not.toContain('+2 Perception')
 
     const nbRaw = `<state:notebook>
       <ent>[T]⠀12:18⠀PM⠀Nov⠀17:⠀Kris⠀introduced⠀themselves⠀to⠀Roman⠀Carax⠀and⠀swapped⠀comm⠀numbers⠀(#774-092-118)⠀before⠀he⠀headed⠀west⠀into⠀the⠀crowd.</ent>
