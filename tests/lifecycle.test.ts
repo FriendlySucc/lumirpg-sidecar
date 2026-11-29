@@ -274,6 +274,36 @@ describe('LumiAtlas frontend host lifecycle', () => {
     win.close()
   })
 
+  test('opens the full Atlas directly under responses and removes it on teardown', () => {
+    const doc = win.document as unknown as Document
+    const host = createMockHost(doc)
+    const chat = doc.createElement('div')
+    const response = doc.createElement('article')
+    const slot = doc.createElement('div')
+    chat.append(response, slot)
+    doc.body.append(chat)
+    const points: string[] = []
+    const ctx = { ...host.ctx, ui: { ...host.ctx.ui, mount(point: string) { points.push(point); return slot } } }
+    const teardown = setup(ctx as unknown as Parameters<typeof setup>[0])
+    expect(points).toEqual(['chat_stream_after'])
+    expect(slot.previousElementSibling).toBe(response)
+    const panel = slot.querySelector('details')!
+    expect(panel.open).toBe(false)
+    panel.querySelector('summary')!.click()
+    expect(panel.open).toBe(true)
+    expect(panel.querySelector('.la-root')).not.toBeNull()
+    expect(panel.textContent).toContain('Analyze')
+    expect(panel.textContent).toContain('Ledger')
+    expect(host.tabRoot.childElementCount).toBe(0)
+    host.emitEvent('CHAT_SWITCHED', { chatId: 'chat_other' })
+    expect(panel.open).toBe(false)
+    host.emitEvent('CHAT_SWITCHED', { chatId: null })
+    expect(panel.hidden).toBe(true)
+    teardown()
+    expect(slot.childElementCount).toBe(0)
+    expect(host.listenerCount()).toBe(0)
+  })
+
   test('mounts, uses ctx.uuid.v4 for init, renders 3 scales, switches chat, and cleans up cleanly', () => {
     const host = createMockHost(win.document as unknown as Document)
     const teardown = setup(host.ctx as unknown as Parameters<typeof setup>[0])

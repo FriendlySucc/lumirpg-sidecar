@@ -48,7 +48,7 @@ simulation after every reply.
 
 1. Install/update from `https://github.com/FriendlySucc/lumirpg-sidecar`.
 2. Grant `generation`, `chats`, `chat_mutation`, and `interceptor` permissions.
-3. Open LumiAtlas → Settings and select a background connection (for example
+3. Expand LumiAtlas below the latest reply, then open Settings and select a background connection (for example
    Terra). This must not be a model route you want to avoid for simulation.
 4. Keep "Enable for this chat" and "Auto-update after replies" enabled, then
    send a normal RP reply or click Analyze.
