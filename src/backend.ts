@@ -137,12 +137,21 @@ async function writeUserConfig(userId: string, config: UserConfig): Promise<void
   await spindle.userStorage.setJson(userConfigPath(), config, { userId, indent: 2 })
 }
 
+class RejectedCheckpoint extends Error {
+  constructor(readonly current: DiskChat | null) {
+    super('Could not read the saved Atlas. Rebuild can recover it from the story; the old checkpoint will be kept as a backup.')
+  }
+}
+
 async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
   if (rt.record) return rt.record
+  let v2: DiskChat | null = null
+  let checkpointRead = false
   try {
-    const v2 = await readDiskChat(chatRecordPath(rt.chatId), rt.userId)
+    v2 = await readDiskChat(chatRecordPath(rt.chatId), rt.userId)
     const raw = v2 ?? await readDiskChat(`${STORAGE_ROOT}/chats/${rt.chatId}.json`, rt.userId)
     if (raw !== null) {
+      checkpointRead = true
       const s = raw.state
       if (raw.schema !== (v2 === null ? 1 : 2) || s?.chatId !== rt.chatId || s.version !== 1 || !s.maps ||
           !(['local','region','world'] as const).every(scale => Array.isArray(s.maps[scale]?.tiles) && Array.isArray(s.maps[scale]?.roads)) ||
@@ -170,6 +179,7 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
     }
   } catch (err) {
     spindle.log.warn(`LumiAtlas: failed loading record for ${rt.chatId}: ${err instanceof Error ? err.message : String(err)}`)
+    if (checkpointRead) throw new RejectedCheckpoint(v2)
     throw new Error('Could not read the saved Atlas; no changes were made.')
   }
   const fresh = defaultChatRecord(rt.chatId)
@@ -523,7 +533,12 @@ async function runAnalysis(
     }
 
     const userConfig = await readUserConfig(rt.userId)
-    const record = await loadChatRecord(rt)
+    let recovery: RejectedCheckpoint | undefined
+    const record = await loadChatRecord(rt).catch(err => {
+      if (mode !== 'rebuild' || trigger !== 'manual' || !(err instanceof RejectedCheckpoint)) throw err
+      recovery = err
+      return defaultChatRecord(rt.chatId)
+    })
     fallbackState = record.state
     const effectiveConfig: EffectiveConfig = {
       ...record.config,
@@ -747,10 +762,28 @@ async function runAnalysis(
       return
     }
     if (controller.signal.aborted || myEpoch !== rt.epoch) return
+    if (recovery) {
+      // Do not touch the checkpoint until the replacement passes storage validation.
+      encodeStoredState(nextInternalState)
+      const path = chatRecordPath(rt.chatId)
+      const current = await readDiskChat(path, rt.userId)
+      if (JSON.stringify(current) !== JSON.stringify(recovery.current)) throw new Error('Saved Atlas changed during recovery. No changes were made; reload before retrying.')
+      if (current !== null) {
+        const storage = spindle.userStorage
+        const suffix = (spindle.host.capabilities['uuid-v1'] ?? 0) >= 1 ? await spindle.uuid.v7() : String(Date.now())
+        const backup = `lumi-atlas-v2/recovery/${rt.chatId}-${suffix}.json`
+        await storage.setJson(backup, current, { userId: rt.userId, indent: 0 })
+        const copied = await storage.getJson<DiskChat>(backup, { userId: rt.userId })
+        if (JSON.stringify(copied) !== JSON.stringify(current)) throw new Error('Could not verify the Atlas backup. The original checkpoint was not replaced.')
+        const latestCheckpoint = await readDiskChat(path, rt.userId)
+        if (JSON.stringify(latestCheckpoint) !== JSON.stringify(current)) throw new Error('Saved Atlas changed during recovery. Reload before retrying.')
+      }
+      if (controller.signal.aborted || myEpoch !== rt.epoch) return
+    }
     try {
       await saveChatRecord(rt, nextRecord)
     } catch {
-      rt.record = { ...record, state: { ...record.state, stale: true, staleReason: 'Simulation save could not be confirmed.' } }
+      rt.record = recovery ? undefined : { ...record, state: { ...record.state, stale: true, staleReason: 'Simulation save could not be confirmed.' } }
       throw new Error('Simulation save could not be confirmed. Refresh before retrying.')
     }
     if (controller.signal.aborted || myEpoch !== rt.epoch) {
@@ -1029,7 +1062,12 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
         emitStatus(userId, activeChatId, 'error', 'Chat is unavailable for this user.', undefined, undefined, origin)
         return
       }
-      const record = await loadChatRecord(rt)
+      let loadError: string | null = null
+      const record = await loadChatRecord(rt).catch(err => {
+        if (!(err instanceof RejectedCheckpoint)) throw err
+        loadError = err.message
+        return defaultChatRecord(activeChatId)
+      })
       const effective: EffectiveConfig = {
         ...record.config,
         connectionId: userConfig.connectionId,
@@ -1055,8 +1093,8 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
           archives: record.archives,
           internalState: record.internalState,
           busy: rt.busy,
-          statusMessage,
-          error: null,
+          statusMessage: loadError ?? statusMessage,
+          error: loadError,
         },
         origin,
       )

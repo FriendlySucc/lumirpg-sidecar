@@ -2603,13 +2603,24 @@ async function readUserConfig(userId) {
 async function writeUserConfig(userId, config) {
   await spindle.userStorage.setJson(userConfigPath(), config, { userId, indent: 2 });
 }
+
+class RejectedCheckpoint extends Error {
+  current;
+  constructor(current) {
+    super("Could not read the saved Atlas. Rebuild can recover it from the story; the old checkpoint will be kept as a backup.");
+    this.current = current;
+  }
+}
 async function loadChatRecord(rt) {
   if (rt.record)
     return rt.record;
+  let v2 = null;
+  let checkpointRead = false;
   try {
-    const v2 = await readDiskChat(chatRecordPath(rt.chatId), rt.userId);
+    v2 = await readDiskChat(chatRecordPath(rt.chatId), rt.userId);
     const raw = v2 ?? await readDiskChat(`${STORAGE_ROOT}/chats/${rt.chatId}.json`, rt.userId);
     if (raw !== null) {
+      checkpointRead = true;
       const s = raw.state;
       if (raw.schema !== (v2 === null ? 1 : 2) || s?.chatId !== rt.chatId || s.version !== 1 || !s.maps || !["local", "region", "world"].every((scale) => Array.isArray(s.maps[scale]?.tiles) && Array.isArray(s.maps[scale]?.roads)) || raw.schema === 2 && Boolean(s.analyzedMessageId) && !raw.internalState) {
         throw new Error("Stored chat record is malformed; refusing to replace it.");
@@ -2634,6 +2645,8 @@ async function loadChatRecord(rt) {
     }
   } catch (err) {
     spindle.log.warn(`LumiAtlas: failed loading record for ${rt.chatId}: ${err instanceof Error ? err.message : String(err)}`);
+    if (checkpointRead)
+      throw new RejectedCheckpoint(v2);
     throw new Error("Could not read the saved Atlas; no changes were made.");
   }
   const fresh = defaultChatRecord(rt.chatId);
@@ -2951,7 +2964,13 @@ async function runAnalysis(rt, mode, trigger, origin, expected) {
       return;
     }
     const userConfig = await readUserConfig(rt.userId);
-    const record = await loadChatRecord(rt);
+    let recovery;
+    const record = await loadChatRecord(rt).catch((err) => {
+      if (mode !== "rebuild" || trigger !== "manual" || !(err instanceof RejectedCheckpoint))
+        throw err;
+      recovery = err;
+      return defaultChatRecord(rt.chatId);
+    });
     fallbackState = record.state;
     const effectiveConfig = {
       ...record.config,
@@ -3159,10 +3178,31 @@ async function runAnalysis(rt, mode, trigger, origin, expected) {
     }
     if (controller.signal.aborted || myEpoch !== rt.epoch)
       return;
+    if (recovery) {
+      encodeStoredState(nextInternalState);
+      const path = chatRecordPath(rt.chatId);
+      const current = await readDiskChat(path, rt.userId);
+      if (JSON.stringify(current) !== JSON.stringify(recovery.current))
+        throw new Error("Saved Atlas changed during recovery. No changes were made; reload before retrying.");
+      if (current !== null) {
+        const storage = spindle.userStorage;
+        const suffix = (spindle.host.capabilities["uuid-v1"] ?? 0) >= 1 ? await spindle.uuid.v7() : String(Date.now());
+        const backup = `lumi-atlas-v2/recovery/${rt.chatId}-${suffix}.json`;
+        await storage.setJson(backup, current, { userId: rt.userId, indent: 0 });
+        const copied = await storage.getJson(backup, { userId: rt.userId });
+        if (JSON.stringify(copied) !== JSON.stringify(current))
+          throw new Error("Could not verify the Atlas backup. The original checkpoint was not replaced.");
+        const latestCheckpoint = await readDiskChat(path, rt.userId);
+        if (JSON.stringify(latestCheckpoint) !== JSON.stringify(current))
+          throw new Error("Saved Atlas changed during recovery. Reload before retrying.");
+      }
+      if (controller.signal.aborted || myEpoch !== rt.epoch)
+        return;
+    }
     try {
       await saveChatRecord(rt, nextRecord);
     } catch {
-      rt.record = { ...record, state: { ...record.state, stale: true, staleReason: "Simulation save could not be confirmed." } };
+      rt.record = recovery ? undefined : { ...record, state: { ...record.state, stale: true, staleReason: "Simulation save could not be confirmed." } };
       throw new Error("Simulation save could not be confirmed. Refresh before retrying.");
     }
     if (controller.signal.aborted || myEpoch !== rt.epoch) {
@@ -3410,7 +3450,13 @@ spindle.onFrontendMessage(async (payload, userId, frontendSessionId) => {
         emitStatus(userId, activeChatId, "error", "Chat is unavailable for this user.", undefined, undefined, origin);
         return;
       }
-      const record = await loadChatRecord(rt);
+      let loadError = null;
+      const record = await loadChatRecord(rt).catch((err) => {
+        if (!(err instanceof RejectedCheckpoint))
+          throw err;
+        loadError = err.message;
+        return defaultChatRecord(activeChatId);
+      });
       const effective = {
         ...record.config,
         connectionId: userConfig.connectionId,
@@ -3427,8 +3473,8 @@ spindle.onFrontendMessage(async (payload, userId, frontendSessionId) => {
         archives: record.archives,
         internalState: record.internalState,
         busy: rt.busy,
-        statusMessage,
-        error: null
+        statusMessage: loadError ?? statusMessage,
+        error: loadError
       }, origin);
       return;
     }

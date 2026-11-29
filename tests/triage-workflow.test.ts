@@ -222,3 +222,22 @@ test('a malformed new-format record never falls back to its old checkpoint', asy
   expect(h.requests).toHaveLength(0)
   expect(h.writes).toHaveLength(0)
 })
+
+test('explicit Rebuild backs up a rejected checkpoint before replacing it', async()=>{
+  const broken = {schema:2,state:{chatId:chat}}
+  const h = await harness(old,{[legacyKey]:legacy(),[jsonKey]:broken})
+  const initial = await h.init()
+  expect(initial.error).toMatch(/saved Atlas/i)
+  expect(initial.config.connectionId).toBe('selected')
+  h.result.next = {statePatch:{world:'<state:world><time>Dusk</date></state:world>'},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('error')
+  expect(h.writes).toEqual([])
+  expect(h.files.get(jsonKey)).toEqual(broken)
+  h.result.next = quiet
+  expect((await h.run('rebuild')).status).toBe('ready')
+  expect(h.writes).toHaveLength(2)
+  expect(h.files.get(h.writes[0])).toEqual(broken)
+  expect(h.writes[0]).toContain('/recovery/')
+  expect(h.writes[1]).toBe(jsonKey)
+  expect(h.files.get(legacyKey)).toEqual(legacy())
+})
