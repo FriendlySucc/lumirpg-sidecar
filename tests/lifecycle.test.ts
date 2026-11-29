@@ -274,6 +274,19 @@ describe('LumiAtlas frontend host lifecycle', () => {
     win.close()
   })
 
+  test('a touch tap does not capture the pointer away from the map tile', () => {
+    const host = createMockHost(win.document as unknown as Document)
+    const teardown = setup(host.ctx as unknown as Parameters<typeof setup>[0])
+    const canvas = host.tabRoot.querySelector('.la-canvas-wrap') as unknown as HTMLElement
+    let captures = 0
+    canvas.setPointerCapture = () => { captures++ }
+    canvas.dispatchEvent(new win.PointerEvent('pointerdown', {pointerId: 1, pointerType: 'touch', button: 0}) as unknown as Event)
+    expect(captures).toBe(0)
+    canvas.dispatchEvent(new win.PointerEvent('pointermove', {pointerId: 1, pointerType: 'touch', clientX: 20}) as unknown as Event)
+    expect(captures).toBe(1)
+    teardown()
+  })
+
   test('only the newest message owns the Atlas, including late mount and chat switches', async () => {
     const doc = win.document as unknown as Document
     const host = createMockHost(doc)

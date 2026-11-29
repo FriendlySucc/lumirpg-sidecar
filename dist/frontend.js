@@ -1646,6 +1646,10 @@ var STYLES = `
 ${HEALTH_STYLES}
 .la-root {
   box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1660,7 +1664,8 @@ ${HEALTH_STYLES}
 }
 .la-root * { box-sizing: border-box; }
 .la-inline { min-width: 0; max-width: 100%; white-space: normal; margin: 0.5em 0 0.75em; border: 1px solid #3a332a; border-radius: 8px; background: #0f0d0b; color: #e8e4df; font: inherit; }
-.la-quick { display: grid; gap: .65em; padding: .8em; background: radial-gradient(ellipse at top left,#303229,#161916 62%); border: 1px solid #7a6244; border-radius: 12px; box-shadow: inset 0 0 0 3px #1a1d19; color: #f4e9d6; font: calc(14px * var(--lumiverse-font-scale, 1))/1.45 var(--lumiverse-font-family, system-ui, sans-serif); text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.la-message-panel { display: block; width: 100%; min-width: 0; max-width: 100%; }
+.la-quick { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: .65em; padding: .8em; background: radial-gradient(ellipse at top left,#303229,#161916 62%); border: 1px solid #7a6244; border-radius: 12px; box-shadow: inset 0 0 0 3px #1a1d19; color: #f4e9d6; font: calc(14px * var(--lumiverse-font-scale, 1))/1.45 var(--lumiverse-font-family, system-ui, sans-serif); text-align: start; white-space: normal; overflow-wrap: anywhere; }
 .la-quick *, .la-quick { box-sizing: border-box; }
 .la-quick[hidden], .la-quick [hidden], .la-section-grid[hidden] { display: none; }
 .la-hud-header { display: flex; align-items: center; gap: .75em; padding-bottom: .55em; border-bottom: 1px solid #6b583e; }
@@ -1680,7 +1685,7 @@ ${HEALTH_STYLES}
 .la-hud-world-fields > div { min-width: 0; padding: .3em .5em; border-radius: 5px; background: #252d25; }
 .la-hud-world-fields dd { margin: 0; color: #f0ebd7; }
 .la-hud-world-fields > [data-world="loc"] { grid-column: 1 / -1; }
-.la-hud-minimap { display: block; flex: 0 1 7em; min-width: 0; margin-inline-start: auto; padding: .2em; border: 1px solid #5a624d; border-radius: 6px; background: #161e1c; color: #d7e3cd; cursor: pointer; }
+.la-hud-minimap { display: block; flex: 0 0 clamp(3em, 23%, 7em); min-width: 0; margin-inline-start: auto; padding: .2em; border: 1px solid #5a624d; border-radius: 6px; background: #161e1c; color: #d7e3cd; cursor: pointer; }
 .la-hud-minimap svg { display: block; width: 100%; height: 2.55em; }
 .la-quick-actions { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,6.5em),1fr)); gap: .35em; }
 .la-quick-actions button { min-height: 2.75em; display: flex; align-items: center; justify-content: center; gap: .35em; flex-wrap: wrap; background: #282c23; border-color: #60543c; }
@@ -1748,8 +1753,8 @@ ${HEALTH_STYLES}
 /* ── Settings ── */
 .la-settings { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid #2a2520; border-radius: 8px; background: #14110e; }
 .la-settings[hidden] { display: none; }
-.la-field { display: flex; flex-direction: column; gap: 3px; font-size: 0.85em; font-weight: 600; color: #8a8078; }
-.la-select { width: 100%; padding: 4px 6px; border-radius: 5px; border: 1px solid #3a332a; background: #0f0d0b; color: #d4ccc0; font: inherit; font-size: 0.92em; }
+.la-field { display: flex; flex-direction: column; min-width: 0; gap: 3px; font-size: 0.85em; font-weight: 600; color: #8a8078; }
+.la-select { width: 100%; min-width: 0; padding: 4px 6px; border-radius: 5px; border: 1px solid #3a332a; background: #0f0d0b; color: #d4ccc0; font: inherit; font-size: 0.92em; }
 .la-toggles { display: flex; gap: 10px; flex-wrap: wrap; }
 .la-check { display: inline-flex; align-items: center; gap: 4px; font-size: 0.92em; font-weight: 500; cursor: pointer; color: #c4bcb0; }
 .la-check input { accent-color: #c4973c; width: 13px; height: 13px; margin: 0; }
@@ -2066,11 +2071,11 @@ ${HEALTH_STYLES}
   border-top: 1px solid #2a2520;
   overflow: hidden;
   background: radial-gradient(circle at 50% 45%, #1a1612 0%, #0f0d0b 100%);
-  touch-action: none; user-select: none;
+  user-select: none;
 }
 .la-canvas-wrap.la-dragging { cursor: grabbing; }
 .la-canvas-wrap:not(.la-dragging) { cursor: grab; }
-.la-svg { width: 100%; height: 100%; display: block; }
+.la-svg { width: 100%; height: 100%; display: block; touch-action: none; }
 .la-empty-overlay {
   position: absolute; inset: 0;
   display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -2080,14 +2085,15 @@ ${HEALTH_STYLES}
 }
 .la-empty-overlay[hidden] { display: none; }
 .la-empty-overlay strong { color: #d4ccc0; font-size: 1em; }
-.la-hud-corner { position: absolute; right: 6px; bottom: 6px; display: flex; gap: 3px; z-index: 2; }
+.la-map-hud { position: absolute; inset-inline: 6px; bottom: 6px; z-index: 2; display: flex; align-items: end; justify-content: space-between; gap: 4px; pointer-events: none; }
+.la-hud-corner { margin-inline-start: auto; display: flex; flex: none; gap: 3px; pointer-events: auto; }
 .la-hud-floors {
-  position: absolute; left: 6px; bottom: 6px; z-index: 2;
-  display: inline-flex; gap: 3px; align-items: center;
+  display: flex; min-width: 0; gap: 3px; align-items: center; pointer-events: auto; overflow-x: auto;
   padding: 2px 3px; border-radius: 6px;
   background: rgba(15,13,11,0.82); border: 1px solid #2a2520;
 }
 .la-hud-floors:empty { display: none; }
+.la-hud-floors > button { flex: none; }
 .la-hud-badge { position: absolute; left: 6px; top: 6px; padding: 2px 6px; border-radius: 4px; font-size: 0.85em; font-weight: 600; background: rgba(15,13,11,0.82); border: 1px solid #2a2520; color: #b0a898; pointer-events: none; }
 
 .la-tile-group { cursor: pointer; }
@@ -2122,6 +2128,21 @@ ${HEALTH_STYLES}
 .la-ledger-body { padding: 6px 8px; }
 .la-ledger-empty { color: #6a6058; font-size: 0.92em; text-align: center; padding: 10px; }
 .la-ledger-content { font-size: 0.92em; white-space: pre-wrap; overflow-wrap: anywhere; color: #c4bcb0; }
+
+@container (max-width: 28em) {
+  .la-state-layout { flex-direction: column; }
+  .la-sidebar { width: auto; max-height: 9em; display: flex; flex-wrap: wrap; align-content: flex-start; gap: .2em; padding: .35em; border-right: 0; border-bottom: 1px solid #2a2520; }
+  .la-sidebar-category { flex-basis: 100%; }
+  .la-sidebar-item { min-height: 2.75em; }
+  .la-health-body { grid-template-columns: minmax(0, 1fr); }
+  .la-med-map svg { height: 9em; }
+}
+@media (pointer: coarse) {
+  .la-quick-actions button, .la-root .la-btn, .la-root .la-select { min-height: 44px; }
+  .la-hud-corner .la-btn { min-width: 44px; }
+  .la-root .la-select { font-size: max(16px, 1em); }
+  .la-svg { touch-action: pan-y pinch-zoom; }
+}
 `;
 var STATE_SECTIONS = [
   { id: "world", label: "World", icon: "\uD83C\uDF0D", category: "Scene", color: "#4e7a8c", collapsible: false },
@@ -2463,7 +2484,9 @@ function setup(ctx) {
   const floorBar = el2("div", "la-hud-floors");
   floorBar.setAttribute("aria-label", "Map floors");
   const emptyOverlay = el2("div", "la-empty-overlay");
-  canvasWrap.append(svg, hudBadge, floorBar, hudCorner, emptyOverlay);
+  const mapHud = el2("div", "la-map-hud");
+  mapHud.append(floorBar, hudCorner);
+  canvasWrap.append(svg, hudBadge, mapHud, emptyOverlay);
   const mapToolbar = el2("div", "la-map-toolbar");
   const pinsToggle = el2("button", "la-btn la-btn-active", "Pins");
   const roadsToggle = el2("button", "la-btn la-btn-active", "Roads");
@@ -2689,6 +2712,7 @@ function setup(ctx) {
       return;
     const footer = bubble.querySelector('[data-spindle-mount="message_footer"]');
     wrapper = ctx.dom.inject(footer ?? bubble, "", "beforeend");
+    wrapper.classList.add("la-message-panel");
     wrapper.append(quick, inline);
     attachedId = latest;
   }
@@ -3469,24 +3493,30 @@ ${state.stream.outputTail}`;
   on(zoomInBtn, "click", () => zoom(0.78));
   on(zoomOutBtn, "click", () => zoom(1.28));
   on(fitBtn, "click", () => fitCamera(true));
+  let pointer = null;
   let dragging = false;
   let dragStartX = 0, dragStartY = 0, camStartX = 0, camStartY = 0;
   on(canvasWrap, "pointerdown", (ev) => {
-    if (ev.button !== 0 || ev.target?.closest("button"))
+    if (pointer !== null || ev.button !== 0 || ev.target?.closest("button, .la-hud-floors"))
       return;
-    dragging = true;
+    pointer = ev.pointerId;
     dragStartX = ev.clientX;
     dragStartY = ev.clientY;
     camStartX = state.camera.x;
     camStartY = state.camera.y;
-    canvasWrap.classList.add("la-dragging");
-    try {
-      canvasWrap.setPointerCapture(ev.pointerId);
-    } catch {}
   });
   on(canvasWrap, "pointermove", (ev) => {
-    if (!dragging)
+    if (ev.pointerId !== pointer)
       return;
+    if (!dragging) {
+      if (Math.hypot(ev.clientX - dragStartX, ev.clientY - dragStartY) < 6)
+        return;
+      dragging = true;
+      canvasWrap.classList.add("la-dragging");
+      try {
+        canvasWrap.setPointerCapture(ev.pointerId);
+      } catch {}
+    }
     const rect = canvasWrap.getBoundingClientRect();
     if (!rect.width || !rect.height)
       return;
@@ -3496,12 +3526,20 @@ ${state.stream.outputTail}`;
     state.camera.y = camStartY - (ev.clientY - dragStartY) * scaleY;
     applyCamera();
   });
-  const endDrag = () => {
+  const endDrag = (ev) => {
+    if (ev.pointerId !== pointer)
+      return;
+    pointer = null;
     dragging = false;
     canvasWrap.classList.remove("la-dragging");
   };
   on(canvasWrap, "pointerup", endDrag);
   on(canvasWrap, "pointercancel", endDrag);
+  on(canvasWrap, "lostpointercapture", endDrag);
+  on(canvasWrap, "pointerleave", (ev) => {
+    if (!dragging)
+      endDrag(ev);
+  });
   on(canvasWrap, "wheel", (ev) => {
     ev.preventDefault();
     zoom(ev.deltaY > 0 ? 1.14 : 0.88);
