@@ -373,6 +373,16 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(hp?.getAttribute('max')).toBe('24')
     expect(hud.querySelector('.la-hud-minimap svg rect')).not.toBeNull()
     expect(hud.querySelector('.la-hud-turn-log li')?.textContent).toBe('Position: Beside the bench')
+    const healthShortcut = hud.querySelector<HTMLButtonElement>('[data-quick="health"]')!
+    healthShortcut.click()
+    const medical = panel.querySelector('.la-health')!
+    expect(medical.querySelector('[data-region="chest"][data-affected="true"]')).not.toBeNull()
+    expect(medical.querySelector('[data-region="left-arm"][data-affected="true"]')).toBeNull()
+    expect(medical.querySelector('meter[aria-label="Health"]')?.getAttribute('value')).toBe('18')
+    expect(medical.querySelector('meter[aria-label="Pain"]')).toBeNull()
+    expect(medical.querySelector('.la-med-condition')?.textContent).toContain('Bruised ribs')
+    healthShortcut.click()
+    expect(panel.open).toBe(false)
     expect(pick('ledger').hidden).toBe(false)
     hud.querySelector<HTMLButtonElement>('[data-quick="ledger"]')!.click()
     expect(panels.map(p => p.hidden)).toEqual([true, true, false, true])

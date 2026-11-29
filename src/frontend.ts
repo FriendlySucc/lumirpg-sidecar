@@ -5,6 +5,7 @@ import {
   defaultTileColor,
   findSharedEdge,
 } from './geometry.js'
+import { HEALTH_STYLES, healthMeter, readHealth, renderHealth } from './health-panel.js'
 import { LEDGER_ELEMENT, renderStateSection } from './state-renderer.js'
 import type {
   AtlasState,
@@ -24,6 +25,7 @@ const ATLAS_ICON_SVG =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8Zm4.2-12.2-6.1 2.4-2.3 6 6.1-2.4 2.3-6Zm-4.2 5.4a1.2 1.2 0 1 1 1.2-1.2 1.2 1.2 0 0 1-1.2 1.2Z"/></svg>'
 
 const STYLES = `
+${HEALTH_STYLES}
 .la-root {
   box-sizing: border-box;
   display: flex;
@@ -72,7 +74,7 @@ const STYLES = `
 .la-hud-resource { display: grid; gap: .1em; }
 .la-hud-resource meter { width: 100%; accent-color: #dc8076; }
 .la-quick button:focus-visible { outline: 2px solid #f0cc8e; outline-offset: 2px; }
-.la-health-body { padding: .7em; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .la-inline > summary { cursor: pointer; padding: 0.65em 0.85em; font-weight: 700; overflow-wrap: anywhere; }
 .la-inline > summary:focus-visible { outline: 2px solid #c4973c; outline-offset: -2px; }
 .la-inline > .la-root { height: auto; min-width: 0; max-height: 56dvh; border-radius: 0 0 8px 8px; }
@@ -1574,20 +1576,11 @@ export function setup(ctx: SpindleFrontendContext) {
       hudScene.hidden = !hudWorldValues.some(field => field.scene && !field.row.hidden)
       if (hudScene.hidden) hudScene.open = false
       hudCondition.textContent = condition || 'Not recorded'
+      const health = readHealth(condition)
       hudResources.replaceChildren()
-      for (const [key, label] of [['HP','Health'], ['MP','Mana'], ['Stamina','Stamina']] as const) {
-        // Meters require an explicit current/max pair; prose or a number alone is not a stat.
-        const match = condition.match(new RegExp(`(?:^|[,;])\\s*${key}\\s*:\\s*(\\d+)\\s*/\\s*(\\d+)\\s*(?=$|[,;])`, 'i'))
-        if (!match) continue
-        const value = Number(match[1]), max = Number(match[2])
-        if (!Number.isSafeInteger(max) || max <= 0 || value > max) continue
+      for (const reading of health.vitals.filter(r => r.label === 'Health' || r.label === 'Mana' || r.label === 'Stamina')) {
         const row = el('div', 'la-hud-resource')
-        const meter = el('meter')
-        meter.setAttribute('min', '0')
-        meter.setAttribute('max', String(max))
-        meter.setAttribute('value', String(value))
-        meter.setAttribute('aria-label', label)
-        row.append(el('span', undefined, `${label} ${value} / ${max}`), meter)
+        row.append(el('span', undefined, `${reading.label} ${reading.display}`), healthMeter(row.ownerDocument, reading))
         hudResources.append(row)
       }
       hudResources.hidden = !hudResources.childElementCount
@@ -1600,7 +1593,7 @@ export function setup(ctx: SpindleFrontendContext) {
         quickRecap.replaceChildren(log)
       } else quickRecap.textContent = notice ?? (changes ? 'No tracked changes' : 'No turn recap yet')
       updateQuickIndicators()
-      if (selectedView === 'health') healthBody.textContent = condition || 'No conditions recorded. HP is not currently tracked.'
+      if (selectedView === 'health') renderHealth(healthBody, health)
       quick.hidden = !state.activeChatId
       inline.hidden = !state.activeChatId
       summary.textContent = state.busy ? 'LumiAtlas · Updating…' : state.error ? 'LumiAtlas · Update failed' : state.atlas?.stale ? 'LumiAtlas · Needs rebuild' : 'LumiAtlas'
