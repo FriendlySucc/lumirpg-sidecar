@@ -306,6 +306,24 @@ describe('LumiAtlas frontend host lifecycle', () => {
     panel.querySelector('summary')!.click()
     expect(panel.open).toBe(true)
     expect(panel.textContent).toContain('Analyze')
+    const view = panel.querySelector('[aria-label="Atlas view"]') as HTMLSelectElement
+    const section = panel.querySelector('[aria-label="State section"]') as HTMLSelectElement
+    const panels = Array.from(panel.querySelectorAll<HTMLElement>('.la-browser > .la-section'))
+    expect(panels.map(p => p.hidden)).toEqual([false, true, true])
+    view.value = 'states'
+    view.dispatchEvent(new win.Event('change') as unknown as Event)
+    expect(panels.map(p => p.hidden)).toEqual([true, false, true])
+    expect(section.closest('label')?.hidden).toBe(false)
+    section.value = 'inv'
+    section.dispatchEvent(new win.Event('change') as unknown as Event)
+    expect(section.value).toBe('inv')
+    view.value = 'ledger'
+    view.dispatchEvent(new win.Event('change') as unknown as Event)
+    expect(panels.map(p => p.hidden)).toEqual([true, true, false])
+    expect(section.closest('label')?.hidden).toBe(true)
+    view.value = 'states'
+    view.dispatchEvent(new win.Event('change') as unknown as Event)
+    expect(section.value).toBe('inv')
     latest = 'next'
     host.emitEvent('CHARACTER_MESSAGE_RENDERED', {})
     expect(first.querySelector('details')).toBeNull()

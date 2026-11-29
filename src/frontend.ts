@@ -42,7 +42,13 @@ const STYLES = `
 .la-inline { min-width: 0; max-width: 100%; white-space: normal; margin: 0.5em 0 0.75em; border: 1px solid #3a332a; border-radius: 8px; background: #0f0d0b; color: #e8e4df; font: inherit; }
 .la-inline > summary { cursor: pointer; padding: 0.65em 0.85em; font-weight: 700; overflow-wrap: anywhere; }
 .la-inline > summary:focus-visible { outline: 2px solid #c4973c; outline-offset: -2px; }
-.la-inline > .la-root { height: auto; min-width: 0; max-height: 46dvh; overflow-y: auto; overscroll-behavior-y: contain; border-radius: 0 0 8px 8px; }
+.la-inline > .la-root { height: auto; min-width: 0; max-height: 46dvh; border-radius: 0 0 8px 8px; }
+.la-view-controls { display: flex; flex: none; gap: 0.45em; flex-wrap: wrap; align-items: end; }
+.la-view-controls > .la-field { flex: 1 1 8em; min-width: 0; }
+.la-view-controls > .la-map-controls { flex: 2 1 16em; padding: 0; border: 0; }
+.la-inline-content { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
+.la-inline-content > * { flex-shrink: 0; }
+.la-view-controls > [hidden], .la-browser > [hidden] { display: none; }
 
 /* ── Header ── */
 .la-header {
@@ -834,7 +840,8 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
 
-  stateLayout.append(sidebar, stateContent)
+  if (!messageMount) stateLayout.append(sidebar)
+  stateLayout.append(stateContent)
   const statesBody = el('div', 'la-section-body')
   statesBody.append(statusBar, stateLayout)
   statesSection.append(statesHead, statesBody)
@@ -850,7 +857,38 @@ export function setup(ctx: SpindleFrontendContext) {
   ledgerSection.append(ledgerHead, ledgerBody)
 
   browser.append(mapSection, statesSection, ledgerSection)
-  root.append(header, settingsBox, errorBanner, staleBanner, thinkingBox, browser)
+  const content = messageMount ? el('div', 'la-inline-content') : root
+  const viewControls = el('div', 'la-view-controls')
+  const viewField = el('label', 'la-field', 'View')
+  const viewSelect = el('select', 'la-select')
+  viewSelect.setAttribute('aria-label', 'Atlas view')
+  const views = { map: mapSection, states: statesSection, ledger: ledgerSection }
+  let selectedView: keyof typeof views = 'map'
+  const sectionField = el('label', 'la-field', 'Section')
+  const sectionSelect = el('select', 'la-select')
+  sectionSelect.setAttribute('aria-label', 'State section')
+  if (messageMount) {
+    for (const [value, label] of [['map', 'Map'], ['states', 'Internal States'], ['ledger', 'Ledger']]) {
+      const option = el('option', undefined, label)
+      option.value = value
+      viewSelect.append(option)
+    }
+    for (const category of CATEGORIES) {
+      const group = el('optgroup')
+      group.label = category
+      for (const section of STATE_SECTIONS.filter(s => s.category === category)) {
+        const option = el('option', undefined, section.label)
+        option.value = section.id
+        group.append(option)
+      }
+      sectionSelect.append(group)
+    }
+    viewField.append(viewSelect)
+    sectionField.append(sectionSelect)
+    viewControls.append(viewField, sectionField, mapControls)
+    root.append(viewControls, content)
+  }
+  content.append(header, settingsBox, errorBanner, staleBanner, thinkingBox, browser)
   let inline: HTMLDetailsElement | undefined
   const summary = el('summary', undefined, 'LumiAtlas')
   if (messageMount) {
@@ -1399,12 +1437,23 @@ export function setup(ctx: SpindleFrontendContext) {
     roadsToggle.classList.toggle('la-btn-active', state.showRoads)
     labelsToggle.classList.toggle('la-btn-active', state.showLabels)
 
-    renderMapSvg()
-    renderInspector()
-    renderStatusBar()
-    renderSidebar()
-    renderStateContent()
-    renderLedger()
+    if (messageMount) {
+      viewSelect.value = selectedView
+      sectionSelect.value = state.stateSection
+      sectionField.hidden = selectedView !== 'states'
+      mapControls.hidden = selectedView !== 'map'
+      for (const [key, panel] of Object.entries(views)) panel.hidden = key !== selectedView
+    }
+    if (!messageMount || selectedView === 'map') {
+      renderMapSvg()
+      renderInspector()
+    }
+    if (!messageMount || selectedView === 'states') {
+      renderStatusBar()
+      if (!messageMount) renderSidebar()
+      renderStateContent()
+    }
+    if (!messageMount || selectedView === 'ledger') renderLedger()
   }
 
   // ── Event wiring ──
@@ -1456,6 +1505,23 @@ export function setup(ctx: SpindleFrontendContext) {
     renderSidebar()
     renderStateContent()
   })
+
+  if (messageMount) {
+    on(viewSelect, 'change', () => {
+      const picked = viewSelect.value
+      if (picked !== 'map' && picked !== 'states' && picked !== 'ledger') return
+      selectedView = picked
+      content.scrollTop = 0
+      renderAll()
+    })
+    on(sectionSelect, 'change', () => {
+      const picked = STATE_SECTIONS.find(section => section.id === sectionSelect.value)
+      if (!picked) return
+      state.stateSection = picked.id
+      content.scrollTop = 0
+      renderStateContent()
+    })
+  }
 
   on(zoneSelect, 'change', () => {
     const picked = zoneSelect.value || null
