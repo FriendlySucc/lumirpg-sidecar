@@ -6,6 +6,7 @@ import {
   findSharedEdge,
 } from './geometry.js'
 import { HEALTH_STYLES, healthMeter, readHealth, renderHealth } from './health-panel.js'
+import { sameMapZone } from './map-identity.js'
 import { LEDGER_ELEMENT, renderStateSection } from './state-renderer.js'
 import type {
   AtlasState,
@@ -1136,11 +1137,10 @@ export function setup(ctx: SpindleFrontendContext) {
 
   function availableLayers(scale: Scale): MapLayer[] {
     const result: MapLayer[] = []
-    const seen = new Set<string>()
     const active = state.atlas?.maps?.[scale]
-    if (active && active.tiles.length > 0) { result.push(active); seen.add(active.id) }
+    if (active && active.tiles.length > 0) result.push(active)
     for (const archived of state.archives[scale] ?? []) {
-      if (archived && archived.tiles.length > 0 && !seen.has(archived.id)) { result.push(archived); seen.add(archived.id) }
+      if (archived && archived.tiles.length > 0 && !result.some(layer => sameMapZone(layer, archived))) result.push(archived)
     }
     return result
   }

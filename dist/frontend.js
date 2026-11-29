@@ -320,6 +320,24 @@ var HEALTH_STYLES = `
 .la-med-empty { color: #c9b7ab; }
 `;
 
+// src/map-identity.ts
+var label = (value) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+function sameMapZone(a, b) {
+  if (a.scale !== b.scale)
+    return false;
+  if (a.id === b.id)
+    return true;
+  const name = label(a.name);
+  if (!name || name !== label(b.name))
+    return false;
+  const anchors = (layer) => new Set(layer.tiles.map((tile) => label(tile.name)).filter(Boolean));
+  const left = anchors(a), right = anchors(b);
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+  if (!smaller.size || smaller.size === 1 && larger.size !== 1)
+    return false;
+  return [...smaller].every((anchor) => larger.has(anchor));
+}
+
 // src/state-renderer.ts
 var LEDGER_ELEMENT = /^(?:(?:[\w.-]+:)?(?:details|ledger|activation)|ledger:[\w.-]+)$/i;
 var BRAILLE_SPACE = /\u2800+/g;
@@ -2684,17 +2702,12 @@ function setup(ctx) {
   }
   function availableLayers(scale) {
     const result = [];
-    const seen = new Set;
     const active = state.atlas?.maps?.[scale];
-    if (active && active.tiles.length > 0) {
+    if (active && active.tiles.length > 0)
       result.push(active);
-      seen.add(active.id);
-    }
     for (const archived of state.archives[scale] ?? []) {
-      if (archived && archived.tiles.length > 0 && !seen.has(archived.id)) {
+      if (archived && archived.tiles.length > 0 && !result.some((layer) => sameMapZone(layer, archived)))
         result.push(archived);
-        seen.add(archived.id);
-      }
     }
     return result;
   }

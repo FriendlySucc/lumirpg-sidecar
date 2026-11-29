@@ -5,6 +5,7 @@ import {
 import { migrateLastInternalState, applyStateDelta, type InternalState } from './internal-state.js'
 import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
+import { sameMapZone } from './map-identity.js'
 import { assessGeneration, sameSourceRevision, type GenerationStart } from './generation-policy.js'
 import { buildRebuildPrompt, extractUnifiedDelta, REBUILD_SYSTEM_PROMPT } from './unified-prompt.js'
 import { ANALYZE_SYSTEM_PROMPT, prepareAnalyze, finishAnalyze, turnStart, sameStoryInput, type StoryRevision } from './analyze-turn.js'
@@ -422,7 +423,7 @@ async function readStoryBackground(
   return { context: parts.join('\n\n').slice(0, 14000), personaName }
 }
 
-function archiveLayerIfChanged(record: ChatRecord, nextState: AtlasState): Record<Scale, MapLayer[]> {
+function archiveLayerIfChanged(record: ChatRecord, nextState: AtlasState, rebuilding: boolean): Record<Scale, MapLayer[]> {
   const archives: Record<Scale, MapLayer[]> = {
     local: [...record.archives.local],
     region: [...record.archives.region],
@@ -432,7 +433,7 @@ function archiveLayerIfChanged(record: ChatRecord, nextState: AtlasState): Recor
   for (const scale of ['local', 'region', 'world'] as Scale[]) {
     const prevLayer = record.state.maps[scale]
     const nextLayer = nextState.maps[scale]
-    if (prevLayer.tiles.length > 0 && prevLayer.id !== nextLayer.id) {
+    if (prevLayer.tiles.length > 0 && prevLayer.id !== nextLayer.id && !(rebuilding && sameMapZone(prevLayer, nextLayer))) {
       archives[scale] = [prevLayer, ...archives[scale].filter((l) => l.id !== prevLayer.id)].slice(0, MAX_ARCHIVES)
     }
   }
@@ -723,7 +724,7 @@ async function runAnalysis(
       internalState: nextInternalState,
       sourceRevision: latestSource,
       processedGenerationId: expected?.generationId,
-      archives: archiveLayerIfChanged(record, nextState),
+      archives: archiveLayerIfChanged(record, nextState, mode === 'rebuild'),
     }
 
     if (controller.signal.aborted || myEpoch !== rt.epoch) return

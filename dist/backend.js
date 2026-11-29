@@ -1330,6 +1330,24 @@ function applyMapDelta(previous, delta) {
   return next;
 }
 
+// src/map-identity.ts
+var label = (value) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+function sameMapZone(a, b) {
+  if (a.scale !== b.scale)
+    return false;
+  if (a.id === b.id)
+    return true;
+  const name = label(a.name);
+  if (!name || name !== label(b.name))
+    return false;
+  const anchors = (layer) => new Set(layer.tiles.map((tile) => label(tile.name)).filter(Boolean));
+  const left = anchors(a), right = anchors(b);
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+  if (!smaller.size || smaller.size === 1 && larger.size !== 1)
+    return false;
+  return [...smaller].every((anchor) => larger.has(anchor));
+}
+
 // src/generation-policy.ts
 function assessGeneration(start, end) {
   const type = end.generationType ?? start.generationType;
@@ -2829,7 +2847,7 @@ ${loreLines.join(`
 
 `).slice(0, 14000), personaName };
 }
-function archiveLayerIfChanged(record, nextState) {
+function archiveLayerIfChanged(record, nextState, rebuilding) {
   const archives = {
     local: [...record.archives.local],
     region: [...record.archives.region],
@@ -2838,7 +2856,7 @@ function archiveLayerIfChanged(record, nextState) {
   for (const scale of ["local", "region", "world"]) {
     const prevLayer = record.state.maps[scale];
     const nextLayer = nextState.maps[scale];
-    if (prevLayer.tiles.length > 0 && prevLayer.id !== nextLayer.id) {
+    if (prevLayer.tiles.length > 0 && prevLayer.id !== nextLayer.id && !(rebuilding && sameMapZone(prevLayer, nextLayer))) {
       archives[scale] = [prevLayer, ...archives[scale].filter((l) => l.id !== prevLayer.id)].slice(0, MAX_ARCHIVES);
     }
   }
@@ -3103,7 +3121,7 @@ async function runAnalysis(rt, mode, trigger, origin, expected) {
       internalState: nextInternalState,
       sourceRevision: latestSource,
       processedGenerationId: expected?.generationId,
-      archives: archiveLayerIfChanged(record, nextState)
+      archives: archiveLayerIfChanged(record, nextState, mode === "rebuild")
     };
     if (controller.signal.aborted || myEpoch !== rt.epoch)
       return;

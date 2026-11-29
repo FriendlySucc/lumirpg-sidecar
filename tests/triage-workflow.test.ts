@@ -120,6 +120,21 @@ test('Rebuild includes older visible transcript and background; the next Analyze
   expect(later.internalState.sections.offscreen_agendas).toContain('<loc>Port</loc>')
 })
 
+test('Rebuild replaces a redrawn zone without archiving a duplicate, but preserves different zones', async()=>{
+  const h = await harness(old, {})
+  const result = (id: string, name: string, rooms: string[]) => ({statePatch:{}, mapPatch:{local:{id, name,
+    tiles:rooms.map((name, i) => ({id:`${id}_${i}`, name, x:i*15, y:0, w:15, h:15}))}}})
+  h.result.next = result('dock', 'Harbor', ['East Pier', 'Ferry Steps'])
+  expect((await h.run('rebuild')).status).toBe('ready')
+  h.result.next = result('market', 'Market', ['East Bridge', 'Food Court'])
+  expect((await h.run('rebuild')).archives.local.map((layer:Bag)=>layer.id)).toEqual(['dock'])
+  h.result.next = result('market_redraw', ' MARKET ', ['Food Court', 'East Bridge', 'West Gate'])
+  const rebuilt = await h.run('rebuild')
+  expect(rebuilt.state.maps.local.id).toBe('market_redraw')
+  expect(rebuilt.archives.local.map((layer:Bag)=>layer.id)).toEqual(['dock'])
+  expect((await h.init()).archives.local.map((layer:Bag)=>layer.id)).toEqual(['dock'])
+})
+
 test('Analyze does not combine an old reply with a newer user, or silently skip a missed reply', async()=>{
   const h = await harness([...old,msg('u2','user','I leave.'),msg('a2','assistant','The gate closes.'),msg('u3','user','I return.'),msg('a3','assistant','It is summer.')])
   const stopped = await h.run()

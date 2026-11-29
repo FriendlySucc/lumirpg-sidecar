@@ -817,10 +817,15 @@ describe('LumiAtlas frontend host lifecycle', () => {
     const archive = { ...atlas.maps.local, id: 'archive', name: 'Archive' }
     const init = { type: 'init', requestId: 'uuid-v4-1', activeChatId: 'chat_abc',
       config: { enabled: true, autoUpdate: true, connectionId: null, reasoningMode: 'off' },
-      connections: [], state: atlas, archives: { local: [archive], region: [], world: [] },
+      connections: [], state: atlas, archives: { local: [archive, { ...atlas.maps.local,
+        id: 'older_market', name: ` ${atlas.maps.local.name.toUpperCase()} `,
+        tiles: atlas.maps.local.tiles.map(tile => ({...tile, id: `old_${tile.id}`})) },
+        { ...atlas.maps.local, id: 'other_market', tiles: atlas.maps.local.tiles.map(tile => ({...tile, name: `Unrelated ${tile.name}`})) }
+      ], region: [], world: [] },
       busy: false, statusMessage: 'Ready', error: null }
     host.emitBackend(init)
     const zone = host.tabRoot.querySelector('select[aria-label="Zone map"]') as HTMLSelectElement
+    expect(Array.from(zone.options, option => option.value)).toEqual(['kabuki_market', 'archive', 'other_market'])
     zone.value = 'archive'
     zone.dispatchEvent(new win.Event('change') as unknown as Event)
     host.emitBackend({ type: 'status', chatId: 'chat_abc', status: 'ready', message: 'Ready', state: atlas,
