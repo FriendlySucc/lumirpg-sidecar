@@ -2692,12 +2692,12 @@ function setup(ctx) {
   hudLog.append(el2("span", "la-hud-label", "Last turn"), quickRecap);
   const quickActions = el2("div", "la-quick-actions");
   const quickButtons = new Map;
-  for (const [id, label] of [["map", "\uD83D\uDDFA Map"], ["inv", "\uD83C\uDF92 Inventory"], ["health", "♥ Health"], ["ledger", "\uD83D\uDCD2 Ledger"], ["full", "Full Atlas"]]) {
+  for (const [id, label] of [["map", "\uD83D\uDDFA Map"], ["inv", "\uD83C\uDF92 Inventory"], ["health", "♥ Health"], ["ledger", "\uD83D\uDCD2 Ledger"]]) {
     const button = el2("button", "la-btn");
     const [icon, ...words] = label.split(" ");
-    const glyph = el2("span", "la-hud-action-icon", id === "full" ? "☰" : icon);
+    const glyph = el2("span", "la-hud-action-icon", icon);
     glyph.setAttribute("aria-hidden", "true");
-    button.append(glyph, el2("span", undefined, id === "full" ? label : words.join(" ")));
+    button.append(glyph, el2("span", undefined, words.join(" ")));
     button.type = "button";
     button.dataset.quick = id;
     if (id !== "ledger")
@@ -3155,7 +3155,7 @@ ${tile.summary}` : ""}`;
     return fields;
   }
   function updateQuickIndicators() {
-    const active = !quickMode ? "full" : selectedView === "states" ? state.stateSection : selectedView;
+    const active = !quickMode ? null : selectedView === "states" ? state.stateSection : selectedView;
     for (const [id, button] of quickButtons)
       button.setAttribute("aria-expanded", String(Boolean(inline?.open) && id === active));
     hudMap.setAttribute("aria-expanded", String(Boolean(inline?.open) && selectedView === "map"));
@@ -3169,7 +3169,7 @@ ${tile.summary}` : ""}`;
       const ledgerAvailable = !state.atlas?.stale && Boolean(revealedLedger(state.internalState?.ledger));
       const ledgerButton = quickButtons.get("ledger");
       if (ledgerAvailable && !ledgerButton.parentElement)
-        quickActions.insertBefore(ledgerButton, quickButtons.get("full"));
+        quickActions.append(ledgerButton);
       if (!ledgerAvailable) {
         ledgerButton.remove();
         if (selectedView === "ledger")
@@ -3419,11 +3419,13 @@ ${state.stream.outputTail}`;
   });
   if (inline) {
     const disclosure = inline;
-    on(summary, "click", () => {
-      if (!disclosure.open) {
+    on(summary, "click", (event) => {
+      if (!disclosure.open || quickMode) {
+        event.preventDefault();
         quickMode = false;
         if (selectedView === "health")
           selectedView = "map";
+        disclosure.open = true;
         renderAll();
       }
     });
@@ -3432,19 +3434,17 @@ ${state.stream.outputTail}`;
     for (const [id, button] of quickButtons)
       on(button, "click", () => {
         const current = selectedView === "states" ? state.stateSection : selectedView;
-        if (id !== "full" && quickMode && disclosure.open && current === id) {
+        if (quickMode && disclosure.open && current === id) {
           disclosure.open = false;
           return;
         }
         state.settingsOpen = false;
-        quickMode = id !== "full";
+        quickMode = true;
         if (id === "inv") {
           selectedView = "states";
           state.stateSection = "inv";
-        } else if (id !== "full")
+        } else
           selectedView = id;
-        else if (selectedView === "health")
-          selectedView = "map";
         disclosure.open = true;
         content.scrollTop = 0;
         renderAll();

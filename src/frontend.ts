@@ -1105,13 +1105,13 @@ export function setup(ctx: SpindleFrontendContext) {
   const hudLog = el('div', 'la-hud-panel')
   hudLog.append(el('span', 'la-hud-label', 'Last turn'), quickRecap)
   const quickActions = el('div', 'la-quick-actions')
-  const quickButtons = new Map<'map' | 'inv' | 'health' | 'ledger' | 'full', HTMLButtonElement>()
-  for (const [id, label] of [['map','🗺 Map'], ['inv','🎒 Inventory'], ['health','♥ Health'], ['ledger','📒 Ledger'], ['full','Full Atlas']] as const) {
+  const quickButtons = new Map<'map' | 'inv' | 'health' | 'ledger', HTMLButtonElement>()
+  for (const [id, label] of [['map','🗺 Map'], ['inv','🎒 Inventory'], ['health','♥ Health'], ['ledger','📒 Ledger']] as const) {
     const button = el('button', 'la-btn')
     const [icon, ...words] = label.split(' ')
-    const glyph = el('span', 'la-hud-action-icon', id === 'full' ? '☰' : icon)
+    const glyph = el('span', 'la-hud-action-icon', icon)
     glyph.setAttribute('aria-hidden', 'true')
-    button.append(glyph, el('span', undefined, id === 'full' ? label : words.join(' ')))
+    button.append(glyph, el('span', undefined, words.join(' ')))
     button.type = 'button'
     button.dataset.quick = id
     // The Ledger shortcut is inserted only when a valid reveal exists.
@@ -1576,7 +1576,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   function updateQuickIndicators(): void {
-    const active = !quickMode ? 'full' : selectedView === 'states' ? state.stateSection : selectedView
+    const active = !quickMode ? null : selectedView === 'states' ? state.stateSection : selectedView
     for (const [id, button] of quickButtons) button.setAttribute('aria-expanded', String(Boolean(inline?.open) && id === active))
     hudMap.setAttribute('aria-expanded', String(Boolean(inline?.open) && selectedView === 'map'))
   }
@@ -1590,7 +1590,7 @@ export function setup(ctx: SpindleFrontendContext) {
     if (inline) {
       const ledgerAvailable = !state.atlas?.stale && Boolean(revealedLedger(state.internalState?.ledger))
       const ledgerButton = quickButtons.get('ledger')!
-      if (ledgerAvailable && !ledgerButton.parentElement) quickActions.insertBefore(ledgerButton, quickButtons.get('full')!)
+      if (ledgerAvailable && !ledgerButton.parentElement) quickActions.append(ledgerButton)
       if (!ledgerAvailable) {
         ledgerButton.remove()
         if (selectedView === 'ledger') selectedView = 'map'
@@ -1837,10 +1837,12 @@ export function setup(ctx: SpindleFrontendContext) {
 
   if (inline) {
     const disclosure = inline
-    on(summary, 'click', () => {
-      if (!disclosure.open) {
+    on(summary, 'click', (event) => {
+      if (!disclosure.open || quickMode) {
+        event.preventDefault()
         quickMode = false
         if (selectedView === 'health') selectedView = 'map'
+        disclosure.open = true
         renderAll()
       }
     })
@@ -1848,15 +1850,14 @@ export function setup(ctx: SpindleFrontendContext) {
     on(disclosure, 'toggle', updateQuickIndicators)
     for (const [id, button] of quickButtons) on(button, 'click', () => {
       const current = selectedView === 'states' ? state.stateSection : selectedView
-      if (id !== 'full' && quickMode && disclosure.open && current === id) {
+      if (quickMode && disclosure.open && current === id) {
         disclosure.open = false
         return
       }
       state.settingsOpen = false
-      quickMode = id !== 'full'
+      quickMode = true
       if (id === 'inv') { selectedView = 'states'; state.stateSection = 'inv' }
-      else if (id !== 'full') selectedView = id
-      else if (selectedView === 'health') selectedView = 'map'
+      else selectedView = id
       disclosure.open = true
       content.scrollTop = 0
       renderAll()
