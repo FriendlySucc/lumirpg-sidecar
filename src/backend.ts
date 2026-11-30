@@ -344,15 +344,18 @@ async function readStoryBackground(
   characterId?: string,
   attachedBookIds?: unknown,
   cancelled: () => boolean = () => false,
-): Promise<{ context: string; personaName: string | null; attachedCount: number; attachedIncomplete: boolean }> {
+): Promise<{ context: string; personaName: string | null; attachedCount: number; attachedIncomplete: boolean; boundCount: number; boundIncomplete: boolean }> {
   const parts: string[] = []
   const attachedIds = new Set(Array.isArray(attachedBookIds)
     ? attachedBookIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
     : [])
-  const attached: {title: string; text: string}[] = []
-  const attachedEntries = new Set<string>()
-  const attachedText = new Set<string>()
+  const attached: {title: string; keys?: string[]; text: string}[] = []
+  const bound: typeof attached = []
+  const completeBooks = new Set<string>()
+  const bookEntryIds = new Set<string>()
+  const bookRecords = new Set<string>()
   let attachedIncomplete = false
+  let boundIncomplete = false
   let personaName: string | null = null
   const clip = (raw: unknown, max: number): string =>
     typeof raw === 'string' ? raw.trim().slice(0, max) : ''
@@ -364,11 +367,11 @@ async function readStoryBackground(
       if (char) {
         const charLines: string[] = []
         if (char.name) charLines.push(`Name: ${char.name}`)
-        const desc = clip(char.description, 4500)
+        const desc = typeof char.description === 'string' ? char.description.trim() : ''
         if (desc) charLines.push(`Description:\n${desc}`)
-        const pers = clip(char.personality, 1500)
+        const pers = typeof char.personality === 'string' ? char.personality.trim() : ''
         if (pers) charLines.push(`Personality:\n${pers}`)
-        const scen = clip(char.scenario, 2500)
+        const scen = typeof char.scenario === 'string' ? char.scenario.trim() : ''
         if (scen) charLines.push(`Scenario:\n${scen}`)
         if (charLines.length) parts.push(`[CHARACTER CARD]\n${charLines.join('\n')}`)
         if (Array.isArray(char.world_book_ids)) charWorldBookIds = char.world_book_ids.filter((id): id is string => typeof id === 'string' && Boolean(id))
@@ -396,90 +399,90 @@ async function readStoryBackground(
     }
   }
 
+  const boundIds = new Set(charWorldBookIds.filter(id => !attachedIds.has(id)))
+  const fullBookIds = new Set([...attachedIds, ...boundIds])
   if (spindle.permissions.has('world_books') && spindle.world_books) {
     if (typeof spindle.world_books.entries?.list === 'function') {
-      for (const bookId of attachedIds) {
-        if (cancelled()) { attachedIncomplete = true; break }
+      for (const bookId of fullBookIds) {
+        if (cancelled()) break
+        const isAttached = attachedIds.has(bookId)
+        const target = isAttached ? attached : bound
         try {
           const seen = new Set<string>()
           for (let offset = 0; ;) {
-            if (cancelled()) { attachedIncomplete = true; break }
+            if (cancelled()) break
             const {data, total} = await spindle.world_books.entries.list(bookId, {limit: 100, offset, userId})
             if (!Array.isArray(data) || !Number.isSafeInteger(total) || total < 0 || (!data.length && offset < total)) throw new Error('Incomplete lorebook page')
             if (offset === 0 && total === 0 && !data.length && !cancelled()) {
-              if (typeof spindle.world_books.get !== 'function' || !(await spindle.world_books.get(bookId, userId))) attachedIncomplete = true
+              if (typeof spindle.world_books.get !== 'function' || !(await spindle.world_books.get(bookId, userId))) throw new Error('Missing lorebook')
             }
             for (const entry of data) {
               if (!entry?.id || seen.has(entry.id)) throw new Error('Invalid or repeated lorebook entry')
               seen.add(entry.id)
-              attachedEntries.add(entry.id)
+              bookEntryIds.add(entry.id)
               if (entry.disabled) continue
               const text = typeof entry.content === 'string' ? prepareMessageText(entry.content) : ''
-              if (!text || attachedText.has(text)) continue
+              if (!text) continue
               const title = clip(entry.comment, 120) || 'Lore entry'
-              attachedText.add(text)
-              attached.push({title, text})
+              const keys = [...new Set([entry.key, entry.keysecondary].flatMap(value =>
+                Array.isArray(value) ? value.filter((k): k is string => typeof k === 'string' && Boolean(k.trim())) : [],
+              ))].sort()
+              const record = {title, ...(keys.length ? {keys} : {}), text}
+              const signature = JSON.stringify(record)
+              if (bookRecords.has(signature)) continue
+              bookRecords.add(signature)
+              target.push(record)
             }
             offset += data.length
             if (offset >= total || !data.length) break
           }
+          if (!cancelled()) completeBooks.add(bookId)
         } catch {
-          attachedIncomplete = true
-          spindle.log.warn('LumiAtlas: could not read every entry in a chat-attached lorebook.')
+          if (isAttached) attachedIncomplete = true
+          else boundIncomplete = true
+          spindle.log.warn(`LumiAtlas: could not read every entry in a ${isAttached ? 'chat-attached' : 'character-bound'} lorebook.`)
         }
       }
-    } else attachedIncomplete = attachedIds.size > 0
+    } else {
+      attachedIncomplete = attachedIds.size > 0
+      boundIncomplete = boundIds.size > 0
+    }
     try {
       const loreLines: string[] = []
       let budget = 6000
-      const seenEntryIds = new Set(attachedEntries)
+      const seenEntryIds = new Set(bookEntryIds)
       if (!cancelled() && typeof spindle.world_books.getActivated === 'function' && typeof spindle.world_books.entries?.get === 'function') {
         const activated = await spindle.world_books.getActivated(chatId, userId)
         let lookupsLeft = 12
         for (const item of Array.isArray(activated) ? activated : []) {
           if (cancelled() || lookupsLeft <= 0 || budget <= 200) break
-          if (!item?.id || seenEntryIds.has(item.id) || (item.bookId && attachedIds.has(item.bookId))) continue
+          if (!item?.id || seenEntryIds.has(item.id) || (item.bookId && completeBooks.has(item.bookId))) continue
           seenEntryIds.add(item.id)
           lookupsLeft--
           const entry = await spindle.world_books.entries.get(item.id, userId)
-          if (entry?.disabled || (entry?.world_book_id && attachedIds.has(entry.world_book_id))) continue
+          if (entry?.disabled || (entry?.world_book_id && completeBooks.has(entry.world_book_id))) continue
           const body = clip(entry?.content, Math.min(1200, budget))
           if (!body) continue
-          const label = clip(entry?.comment || item.comment || item.keys?.join(', '), 80) || 'Lore'
-          loreLines.push(`- ${label}: ${body}`)
-          budget -= body.length + label.length + 6
+          const label = clip(entry?.comment || item.comment, 80) || 'Lore'
+          const keys = clip((entry?.key?.length ? entry.key : item.keys)?.join(', '), 200)
+          loreLines.push(`- ${label}${keys ? ` [keywords: ${keys}]` : ''}: ${body}`)
+          budget -= loreLines.at(-1)!.length + 1
         }
       }
-      if (budget > 600 && charWorldBookIds.length && typeof spindle.world_books.entries?.list === 'function') {
-        for (const bookId of charWorldBookIds.slice(0, 2)) {
-          if (cancelled() || budget <= 400) break
-          if (attachedIds.has(bookId)) continue
-          const listed = await spindle.world_books.entries.list(bookId, { limit: 25, userId })
-          const entries = Array.isArray(listed?.data) ? listed.data : []
-          const prioritized = [
-            ...entries.filter((e) => e && !e.disabled && e.constant),
-            ...entries.filter((e) => e && !e.disabled && !e.constant),
-          ]
-          for (const entry of prioritized) {
-            if (!entry?.id || seenEntryIds.has(entry.id) || budget <= 200) continue
-            seenEntryIds.add(entry.id)
-            const body = clip(entry.content, Math.min(1000, budget))
-            if (!body) continue
-            const label = clip(entry.comment || (Array.isArray(entry.key) ? entry.key.join(', ') : ''), 80) || 'Lore'
-            loreLines.push(`- ${label}: ${body}`)
-            budget -= body.length + label.length + 6
-          }
-        }
-      }
+
       if (loreLines.length) parts.push(`[WORLD LORE]\n${loreLines.join('\n')}`)
     } catch (err) {
       spindle.log.warn(`LumiAtlas: could not read world books: ${err instanceof Error ? err.message : String(err)}`)
     }
-  } else attachedIncomplete = attachedIds.size > 0
+  } else {
+    attachedIncomplete = attachedIds.size > 0
+    boundIncomplete = boundIds.size > 0
+  }
 
-  const memory = attached.length ? `\n\n[CHAT-ATTACHED LOREBOOKS]\n${JSON.stringify(attached)}` : ''
-  return { context: parts.join('\n\n').slice(0, 14000) + memory, personaName,
-    attachedCount: attached.length, attachedIncomplete }
+  if (attached.length) parts.push(`[CHAT-ATTACHED LOREBOOKS]\n${JSON.stringify(attached)}`)
+  if (bound.length) parts.push(`[CHARACTER-BOUND LOREBOOKS]\n${JSON.stringify(bound)}`)
+  return { context: parts.join('\n\n'), personaName,
+    attachedCount: attached.length, attachedIncomplete, boundCount: bound.length, boundIncomplete }
 }
 
 function archiveLayerIfChanged(record: ChatRecord, nextState: AtlasState, rebuilding: boolean): Record<Scale, MapLayer[]> {
@@ -676,7 +679,7 @@ async function runAnalysis(
     const update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy ? null : prepareAnalyze(messages, baseMap, seedState)
     const name = background?.personaName || [...messages].reverse().find(m => m.role === 'user' && m.name)?.name
     const userPrompt = update?.prompt ?? buildRebuildPrompt(messages, baseMap, seedState, name, background?.context)
-    const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing)' : ''}`
+    const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.boundCount ? ` + ${background.boundCount} character-bound lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing)' : ''}${background?.boundIncomplete ? ' (some character-bound lore missing)' : ''}`
 
     // Runs are serialized by enqueue. Only an actual cancellation should advance
     // the epoch; starting this job must not invalidate already queued turns.
@@ -712,7 +715,7 @@ async function runAnalysis(
     )
 
     const effectiveModel = chosen.model.trim()
-    const genParams: Record<string, unknown> = { temperature: 0.2, max_tokens: 8192 }
+    const genParams: Record<string, unknown> = { temperature: 0.2, max_tokens: editing ? 8192 : 16384 }
     if (effectiveModel) genParams.model = effectiveModel
     const genRequest = {
       type: 'raw' as const,

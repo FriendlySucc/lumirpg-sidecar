@@ -166,7 +166,7 @@ test('Rebuild reads chat-attached story memory beyond the activated entries and 
     {id:'one',comment:'Chapter 1',content:'The old guild bargain. ' + 'Memory detail. '.repeat(100) + 'EndOfChapterOne'},
     {id:'disabled',disabled:true,content:'DoNotImport'},
     {id:'two',comment:'Chapter 2',content:'The dock was reopened.'},
-    {id:'copy',content:'The dock was reopened.'},
+    {id:'copy',comment:'Chapter 2',content:'The dock was reopened.'},
   ]
   host.world_books.entries.list = async (id:string, options:Bag) => {
     requested.push(id)
@@ -233,6 +233,93 @@ test('empty attached books are distinguished from unavailable ones', async()=>{
   expect((await h.run('rebuild')).message).not.toContain('some attached lore missing')
   host.world_books.get = async () => null
   expect((await h.run('rebuild')).message).toContain('some attached lore missing')
+})
+
+test('Rebuild preserves distinct character labels and keyword-only identities in lore', async()=>{
+  const h = await harness([...old], {})
+  const host = (globalThis as Bag).spindle
+  host.characters.get = async () => ({name:'Harbor Chronicle',world_book_ids:['setting']})
+  host.world_books.entries.list = async () => ({total:4,data:[
+    {id:'1',comment:'Bert Vale',content:'Works at the ferry.'},
+    {id:'2',comment:'Clara Vale',content:'Works at the ferry.'},
+    {id:'3',key:['Ada Vale'],content:'Works at the ferry.'},
+    {id:'4',comment:'Bert Vale',content:'Works at the ferry.'},
+  ]})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const prompt = h.requests[0].messages[1].content as string
+  expect(prompt).toContain('Clara Vale')
+  expect(prompt).toContain('Ada Vale')
+  expect(prompt.match(/Bert Vale/g)).toHaveLength(1)
+})
+
+test('Rebuild falls back to unseen activated entries from a partly unreadable bound book', async()=>{
+  const h = await harness([...old], {})
+  const host = (globalThis as Bag).spindle
+  host.characters.get = async () => ({name:'Harbor Chronicle',world_book_ids:['setting']})
+  host.world_books.entries.list = async (_id:string,{offset}:Bag) => {
+    if (offset) throw new Error('second page failed')
+    return {total:2,data:[{id:'seen',comment:'Read from page',content:'Already included'}]}
+  }
+  host.world_books.getActivated = async () => ['seen','missing'].map(id=>({id,bookId:'setting'}))
+  host.world_books.entries.get = async (id:string) => ({world_book_id:'setting',content:id === 'seen' ? 'Duplicate lookup' : 'Recovered active NPC'})
+  const status = await h.run('rebuild')
+  expect(status.status).toBe('ready')
+  expect(status.message).toContain('some character-bound lore missing')
+  expect(h.requests[0].messages[1].content).toContain('Recovered active NPC')
+  expect(h.requests[0].messages[1].content).not.toContain('Duplicate lookup')
+})
+
+test('an unseen lorebook cast member survives Rebuild and progresses in Analyze', async()=>{
+  const h = await harness([...old], {})
+  const host = (globalThis as Bag).spindle
+  const name = 'Iona Vale'
+  const thoughts = {tQ1:'Open the ferry route.',tQ2:'Wary about the delay.',tQ3:'The crew is waiting.',tQ4:'Their pay depends on it.',tQ5:'Give me a real departure time.'}
+  host.characters.get = async () => ({name:'Harbor Chronicle', description:'Long introduction. '.repeat(300) + 'CAST AT END', world_book_ids:['setting','setting']})
+  const reads: number[] = []
+  host.world_books.entries.list = async (id:string, {offset = 0, userId}:Bag) => {
+    expect([id,userId]).toEqual(['setting',uid])
+    reads.push(offset)
+    if (!offset) return {data:Array.from({length:28},(_,i)=>({id:`place-${i}`,content:`Place ${i}: `+'Long geography. '.repeat(45)})),total:30}
+    return {data:[{id:'hidden',disabled:true,content:'DISABLED CAST'},{id:'unseen',comment:name,content:'Ferry captain working from the north pier. Waiting for the tide.'}],total:30}
+  }
+  h.result.next = {statePatch:{
+    offscreen_agendas:{records:[{name,fields:{loc:'North Pier',agenda:'Waiting for the tide',goal:'Open the ferry route'}}]},
+    thoughts:{records:[{name,fields:thoughts}]},
+  },mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const rebuild = h.requests[0].messages[1].content as string
+  expect(rebuild).toContain('[CHARACTER-BOUND LOREBOOKS]')
+  expect(rebuild).toContain('CAST AT END')
+  expect(rebuild).toContain(name)
+  expect(rebuild.split('FULL VISIBLE TRANSCRIPT')[1]).not.toContain(name)
+  expect(rebuild).not.toContain('DISABLED CAST')
+  expect(reads).toEqual([0,28])
+
+  h.rows.push(msg('u2','user','I eat breakfast.'),msg('a2','assistant','Two hours pass. The tide comes in.'))
+  h.result.next = {statePatch:{offscreen_agendas:{[name]:{agenda:'Preparing for departure'}},thoughts:{[name]:{tQ2:'Relieved the tide is in.'}}},mapPatch:{}}
+  const next = await h.run('auto')
+  expect(next.status).toBe('ready')
+  expect(reads).toEqual([0,28])
+  expect(h.requests).toHaveLength(2)
+  const request = h.requests[1].messages
+  const data = JSON.parse(request[1].content)
+  expect(data.atlas.state.offscreen_agendas[name].agenda).toBe('Waiting for the tide')
+  expect(data.atlas.state.thoughts[name]).toEqual(thoughts)
+  expect(data.turn.map((m:Bag)=>m.content).join(' ')).not.toContain(name)
+  expect(request[0].content).toContain('Review the entire saved cast')
+  for (const prompt of [rebuild, request[0].content]) {
+    expect(prompt).toContain("What's your goal right now?")
+    expect(prompt).toContain('How do you feel about what just happened?')
+    expect(prompt).toContain('Where is your mind right now?')
+    expect(prompt).toContain('Why do you care?')
+    expect(prompt).toContain('If you could speak your mind right now, what would you actually say?')
+  }
+  expect(next.internalState.sections.offscreen_agendas).toContain('<agenda>Preparing for departure</agenda>')
+  for (const [key,value] of Object.entries({...thoughts,tQ2:'Relieved the tide is in.'})) {
+    expect(next.internalState.sections.thoughts).toContain(`<${key}>${value}</${key}>`)
+  }
+  const resumed = await harness(h.rows,Object.fromEntries(h.files))
+  expect((await resumed.init()).internalState.sections.thoughts).toBe(next.internalState.sections.thoughts)
 })
 
 test('Rebuild replaces a redrawn zone without archiving a duplicate, but preserves different zones', async()=>{
