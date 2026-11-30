@@ -313,19 +313,22 @@ describe('LumiAtlas frontend host lifecycle', () => {
       uninject: (node: Element) => node.remove(),
     } }
     const teardown = setup(ctx as unknown as Parameters<typeof setup>[0])
-    const panel = first.querySelector<HTMLDetailsElement>('.la-inline')!
+    const panel = first.querySelector<HTMLElement>('.la-inline')!
     expect(panel).not.toBeNull()
-    expect(panel.open).toBe(false)
+    expect(panel.hidden).toBe(true)
     const hud = first.querySelector<HTMLElement>('[aria-label="Atlas quick status"]')!
     expect(hud.textContent).toContain('Health')
-    expect(hud.querySelectorAll('[data-quick="full"]')).toHaveLength(0)
+    const full = hud.querySelector<HTMLButtonElement>('[data-quick="full"]')!
+    expect(full?.textContent).toContain('Full Atlas')
+    expect(first.querySelectorAll('.la-inline > summary')).toHaveLength(0)
+    expect(full.getAttribute('aria-expanded')).toBe('false')
     expect(hud.querySelector('[data-quick="ledger"]')).toBeNull()
     hud.querySelector<HTMLButtonElement>('[data-quick="health"]')!.click()
-    expect(panel.open).toBe(true)
+    expect(panel.hidden).toBe(false)
     expect(panel.querySelector<HTMLElement>('.la-section-grid')?.hidden).toBe(true)
     expect(panel.querySelector('.la-health')?.textContent).toContain('No conditions recorded')
-    panel.querySelector('summary')!.click()
-    expect(panel.open).toBe(true)
+    full.click()
+    expect(panel.hidden).toBe(false)
     expect(panel.querySelector<HTMLElement>('.la-section-grid')?.hidden).toBe(false)
     const settings = panel.querySelector<HTMLButtonElement>('button[aria-label="Atlas settings"]')!
     const menu = panel.querySelector<HTMLElement>('[aria-label="LumiAtlas settings"]')!
@@ -379,7 +382,7 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(sceneDetails.open).toBe(true)
     sceneDetails.querySelector('summary')!.click()
     expect(sceneDetails.open).toBe(false)
-    expect(panel.open).toBe(true)
+    expect(panel.hidden).toBe(false)
     expect(worldPanel.querySelector('[data-world="loc"] dd')?.textContent).toBe('East Bridge & Market')
     for (const [key, value] of Object.entries({time: '21:15', date: '17 November', ct: '28', weather: 'Light rain', room: 'Gatehouse', user_pos: 'By the gate', pacing: 'Downtime'})) {
       expect(worldPanel.querySelector(`[data-world="${key}"] dd`)?.textContent).toBe(value)
@@ -398,17 +401,17 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(medical.querySelector('meter[aria-label="Pain"]')).toBeNull()
     expect(medical.querySelector('.la-med-condition')?.textContent).toContain('Bruised ribs')
     healthShortcut.click()
-    expect(panel.open).toBe(false)
+    expect(panel.hidden).toBe(true)
     expect(pick('ledger').hidden).toBe(false)
     hud.querySelector<HTMLButtonElement>('[data-quick="ledger"]')!.click()
     expect(panels.map(p => p.hidden)).toEqual([true, true, false, true])
     expect(panels[2].textContent).toContain('Level 2')
-    panel.querySelector('summary')!.click()
+    full.click()
     expect((nav as HTMLElement).hidden).toBe(false)
-    panel.querySelector('summary')!.click()
-    expect(panel.open).toBe(false)
-    panel.querySelector('summary')!.click()
-    expect(panel.open).toBe(true)
+    full.click()
+    expect(panel.hidden).toBe(true)
+    full.click()
+    expect(panel.hidden).toBe(false)
     pick('map').click()
     expect(panel.querySelector<HTMLElement>('.la-map-controls')?.hidden).toBe(false)
     pick('inv').click()
@@ -422,7 +425,7 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(doc.querySelectorAll('.la-inline')).toHaveLength(1)
     latest = null
     host.emitEvent('CHAT_SWITCHED', { chatId: 'chat_other' })
-    expect(panel.open).toBe(false)
+    expect(panel.hidden).toBe(true)
     expect(next.childElementCount).toBe(0)
     teardown()
     expect(doc.querySelector('.la-inline')).toBeNull()
