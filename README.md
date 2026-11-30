@@ -6,6 +6,8 @@ focus on prose while a separately chosen model maintains continuity.
 
 ## How it works
 
+**Swipes and regenerations:** After an incremental Analyze commits a new reply, Atlas keeps one checkpoint from before that reply, including maps and archives. Alternatives for the newest reply reuse that same checkpoint and do not advance the turn again. With auto-update on, Atlas analyzes the selected alternate; with it off, click Analyze. An older reply or modified earlier history still requires Rebuild. First build, Rebuild and older saves don't have a pre-reply checkpoint yet; the next successfully analyzed new reply starts this rolling backup.
+
 In Atlas Settings, choose an existing Lumiverse connection for Updates and optionally a larger-context connection for Rebuild & first build. If unset, Rebuild uses the Updates connection. Direct Atlas edits use the Updates connection.
 
 For exported story history, import the lorebook into Lumiverse and attach it to the intended chat. First build and Rebuild send enabled entries from chat-attached books to the selected background model even if they did not activate in the latest scene. Atlas no longer imposes a character or page cap on these entries; the full request still has to fit the provider's context window. Atlas reports the number of entries included and warns about unreadable material. It does not edit the books. Confirmed events on the current chat branch take precedence over conflicting summaries. Unattached export files are not read.

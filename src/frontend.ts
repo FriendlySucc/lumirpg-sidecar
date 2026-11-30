@@ -1637,7 +1637,7 @@ export function setup(ctx: SpindleFrontendContext) {
       if (selectedView === 'health') renderHealth(healthBody, health)
       quick.hidden = !state.activeChatId
       inline.hidden = !state.activeChatId
-      summary.textContent = state.busy ? 'LumiAtlas · Updating…' : state.error ? 'LumiAtlas · Update failed' : state.atlas?.stale ? 'LumiAtlas · Needs rebuild' : 'LumiAtlas'
+      summary.textContent = state.busy ? 'LumiAtlas · Updating…' : state.error ? 'LumiAtlas · Update failed' : state.atlas?.stale ? 'LumiAtlas · Not synced' : 'LumiAtlas'
     }
 
     const hasChat = !!state.activeChatId

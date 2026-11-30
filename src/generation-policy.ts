@@ -3,6 +3,8 @@ export interface GenerationStart {
   generationId?: unknown
   generationType?: unknown
   backgroundSwipe?: unknown
+  targetMessageId?: unknown
+  targetSwipeId?: unknown
   extensionId?: unknown
 }
 export interface GenerationEnd {
@@ -19,13 +21,18 @@ export interface SourceRevision {
   content: string
 }
 
+export function isReplacementGeneration(type: unknown): boolean {
+  return type === 'swipe' || type === 'regenerate'
+}
+
 /** Ignore errors, background swipes, impersonation, and unrelated generations. */
 export function assessGeneration(start: GenerationStart, end: GenerationEnd): {eligible: boolean; messageId?: string} {
   const type = end.generationType ?? start.generationType
   if (typeof start.chatId !== 'string' || !start.chatId || start.chatId !== end.chatId ||
       typeof start.generationId !== 'string' || !start.generationId || start.generationId !== end.generationId ||
       typeof end.messageId !== 'string' || !end.messageId || end.error || start.backgroundSwipe === true ||
-      start.extensionId || (type !== undefined && type !== 'normal')) {
+      start.extensionId || (type !== undefined && type !== 'normal' && !isReplacementGeneration(type)) ||
+      (isReplacementGeneration(type) && start.targetMessageId !== end.messageId)) {
     return {eligible: false}
   }
   return {eligible: true, messageId: end.messageId}

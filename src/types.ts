@@ -124,6 +124,16 @@ export interface ChatRecord {
   internalState?: InternalState
   sourceRevision?: { id: string; role: string; swipe_id: number; content: string }
   processedGenerationId?: string
+  previousTurn?: TurnCheckpoint
+}
+
+/** Stable base for all alternatives of targetId. Never nested. */
+export interface TurnCheckpoint {
+  targetId: string
+  inputHash: string
+  state: AtlasState
+  archives: ChatRecord['archives']
+  internalState: InternalState
 }
 
 export type BackendToFrontendMessage =

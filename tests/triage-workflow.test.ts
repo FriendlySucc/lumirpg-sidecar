@@ -53,8 +53,128 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
     await until(()=>notices.slice(n).some(x=>x.type==='status' && ['ready','error','stale'].includes(x.status)))
     return notices.at(-1)!
   }
-  return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:()=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat})}
+  return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
 }
+
+test('latest swipes reuse the persisted pre-reply checkpoint until the next turn commits', async()=>{
+  const rows = [...old,msg('u2','user','I look around.'),msg('a2','assistant','You find a ruby.')]
+  const initial = await harness(rows)
+  initial.result.next = {statePatch:{inv:{inv:'Brass compass; Ruby'}},mapPatch:{}}
+  expect((await initial.run()).status).toBe('ready')
+  const h = await harness(rows,Object.fromEntries(initial.files))
+  async function select(swipe_id:number, content:string, inv:string) {
+    rows[rows.length-1] = {...rows.at(-1)!, swipe_id, content}
+    h.result.next = {statePatch:{inv:{inv}},mapPatch:{}}
+    const n = h.notices.length
+    h.event('MESSAGE_SWIPED',{messageId:rows.at(-1)!.id,action:'selected'})
+    await h.until(()=>h.notices.slice(n).some(x=>['ready','stale','error'].includes(x.status)))
+    return h.notices.at(-1)!
+  }
+  const silver = await select(1,'You find silver.','Brass compass; Silver')
+  expect(silver.status).toBe('ready')
+  expect(silver.internalState.sections.world).toContain('<ct>29</ct>')
+  expect(JSON.parse(h.requests[0].messages[1].content).atlas.state.inv.inv).toBe('Brass compass')
+  expect((await select(2,'You find amber.','Brass compass; Amber')).status).toBe('ready')
+  expect(JSON.parse(h.requests[1].messages[1].content).atlas.state.inv.inv).toBe('Brass compass')
+  rows.push(msg('u3','user','I walk on.'),msg('a3','assistant','You reach a bridge.'))
+  h.result.next = quiet
+  expect((await h.run()).status).toBe('ready')
+  const next = await select(1,'You reach a well.','Brass compass; Amber')
+  expect(next.status).toBe('ready')
+  expect(next.internalState.sections.world).toContain('<ct>30</ct>')
+  expect(JSON.parse(h.requests[3].messages[1].content).atlas.state.inv.inv).toBe('Brass compass; Amber')
+  expect(h.bgReads).toEqual([])
+})
+
+test('a newer swipe supersedes an in-flight alternate without marking history stale', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','You find a ruby.')]
+  const h = await harness(rows)
+  expect((await h.run()).status).toBe('ready')
+  rows[3] = {...rows[3],swipe_id:1,content:'You find silver.'}
+  h.result.during = () => {
+    h.result.during = undefined
+    h.event('MESSAGE_EDITED',{message:{...rows[3]}})
+    rows[3] = {...rows[3],swipe_id:2,content:'You find amber.'}
+    h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  }
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  await h.until(()=>h.files.get(jsonKey).sourceRevision.swipe_id===2)
+  expect(h.writes).toEqual([jsonKey,jsonKey])
+  expect(h.notices.some(x=>x.status==='stale')).toBe(false)
+  expect((await h.init()).internalState.sections.world).toContain('<ct>29</ct>')
+})
+
+test('a swipe after an interrupted proposal can be retried without moving the checkpoint', async()=>{
+  const rows = [...old,msg('u2','user','I look around.'),msg('a2','assistant','You find a ruby.')]
+  const h = await harness(rows)
+  h.result.next = {statePatch:{inv:{inv:'Brass compass; Ruby'}},mapPatch:{}}
+  expect((await h.run()).status).toBe('ready')
+  const saved = structuredClone(h.files.get(jsonKey))
+  rows[3] = {...rows[3],swipe_id:1,content:'You find silver.'}
+  h.result.next = {statePatch:{inventory_typo:{foo:'bad'}},mapPatch:{}}
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  await h.until(()=>h.notices.at(-1)?.status==='error')
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  expect((await h.init()).state.stale).toBe(true)
+  h.result.next = quiet
+  const retried = await h.run()
+  expect(retried.status).toBe('ready')
+  expect(retried.internalState.sections.inv).not.toContain('Ruby')
+  expect(h.files.get(jsonKey).previousTurn).toEqual(saved.previousTurn)
+})
+
+test('regeneration follows a different swipe selected during streaming', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','You find a ruby.')]
+  const h = await harness(rows)
+  expect((await h.run()).status).toBe('ready')
+  const gen = {generationId:'regen',generationType:'regenerate',targetMessageId:'a2',targetSwipeId:1}
+  h.event('GENERATION_STARTED',gen)
+  rows[3] = {...rows[3],swipe_id:2,content:'You find amber.'}
+  const reads = (globalThis as Bag).spindle.chat.getMessages
+  let sawNavigation = false
+  ;(globalThis as Bag).spindle.chat.getMessages = async (...args:unknown[]) => {sawNavigation = true; return reads(...args)}
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  await h.until(()=>sawNavigation)
+  h.event('GENERATION_ENDED',{...gen,messageId:'a2'})
+  await h.until(()=>h.files.get(jsonKey).sourceRevision.swipe_id===2)
+  expect(h.requests).toHaveLength(2)
+})
+
+test('malformed archive in a swipe checkpoint cannot overwrite the current save', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','You find a ruby.')]
+  const initial = await harness(rows)
+  expect((await initial.run()).status).toBe('ready')
+  const saved = initial.files.get(jsonKey)
+  saved.previousTurn.archives.local = [{}]
+  const h = await harness(rows,Object.fromEntries(initial.files))
+  expect((await h.init()).error).toBeNull()
+  rows[3] = {...rows[3],swipe_id:1,content:'You find silver.'}
+  expect((await h.run()).status).toBe('stale')
+  expect(h.requests).toHaveLength(0)
+  expect(h.files.get(jsonKey).archives).toEqual(saved.archives)
+})
+
+test('regeneration reads the pre-reply state and analyzes only the final selected response', async()=>{
+  const rows = [...old,msg('u2','user','I look around.'),msg('a2','assistant','You find a ruby.')]
+  const h = await harness(rows)
+  h.result.next = {statePatch:{inv:{inv:'Brass compass; Ruby'}},mapPatch:{}}
+  expect((await h.run()).status).toBe('ready')
+  const gen = {generationId:'regen',generationType:'regenerate',targetMessageId:'a2',targetSwipeId:1}
+  rows[3] = {...rows[3],content:'',swipe_id:1}
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'added'})
+  h.event('GENERATION_STARTED',gen)
+  const rp = JSON.stringify(await h.rp({generationType:'regenerate',excludeMessageId:'a2'}))
+  expect(rp).toContain('Brass compass')
+  expect(rp).not.toContain('Ruby')
+  rows[3].content = 'You find nothing.'
+  h.result.next = quiet
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'updated'})
+  h.event('GENERATION_ENDED',{...gen,messageId:'a2'})
+  await h.until(()=>h.files.get(jsonKey).sourceRevision.swipe_id === 1)
+  expect(h.requests).toHaveLength(2)
+  expect(h.notices.some(x=>x.status==='stale')).toBe(false)
+  expect((await h.init()).internalState.sections.inv).not.toContain('Ruby')
+})
 
 test('a settled chat analyzes just the newest exchange against JSON; sparse saves are not bootstrap requests', async()=>{
   const rows = [...old, msg('hidden','user','HiddenMarker',true), msg('u2','user','I cry and step back.'), msg('s','system','SystemMarker'),msg('a2','assistant','Kris stops by the bench.')]
