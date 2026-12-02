@@ -366,7 +366,7 @@ describe('LumiAtlas frontend host lifecycle', () => {
     host.emitBackend({ type: 'status', chatId: 'chat_abc', status: 'ready', message: 'Ready',
       state: { ...makeSampleState('chat_abc'), lastTurnChanges: ['Position: Beside the bench'] },
       internalState: { sections: {
-        inv: '<state:inv><status>Bruised ribs; HP: 18/24</status></state:inv>',
+        inv: '<state:inv><status>Bruised ribs; HP: 18/24</status><items><item><id>coat</id><name>Raincoat</name><placement>equipped</placement><condition>Patched cuff</condition></item></items></state:inv>',
         world: '<state:world><loc>East Bridge &amp; Market</loc><time>21:15</time><date>17 November</date><ct>28</ct><weather>Light rain</weather><room>Gatehouse</room><user_pos>By the gate</user_pos><pacing>Downtime</pacing></state:world>',
       },
         ledger: '<details class="ldg-source"><activation>REVEALED</activation><stat>Level 2</stat></details>' } })
@@ -402,6 +402,15 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(medical.querySelector('.la-med-condition')?.textContent).toContain('Bruised ribs')
     healthShortcut.click()
     expect(panel.hidden).toBe(true)
+    hud.querySelector<HTMLButtonElement>('[data-quick="inv"]')!.click()
+    const search = panel.querySelector<HTMLInputElement>('[aria-label="Search inventory"]')!
+    search.focus()
+    search.value = 'patched'
+    search.dispatchEvent(new win.Event('input') as unknown as Event)
+    host.emitBackend({ type: 'status', chatId: 'chat_abc', status: 'ready', message: 'Turn saved' })
+    const refreshedSearch = panel.querySelector<HTMLInputElement>('[aria-label="Search inventory"]')!
+    expect(refreshedSearch.value).toBe('patched')
+    expect(doc.activeElement === refreshedSearch).toBe(true)
     expect(pick('ledger').hidden).toBe(false)
     hud.querySelector<HTMLButtonElement>('[data-quick="ledger"]')!.click()
     expect(panels.map(p => p.hidden)).toEqual([true, true, false, true])

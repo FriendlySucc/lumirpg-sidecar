@@ -4,6 +4,7 @@ import {
   emptyAtlasState,
 } from './geometry.js'
 import { migrateLastInternalState, applyStateDelta, type InternalState } from './internal-state.js'
+import { applyAnalyzeState, validateInventorySection } from './analyze-state.js'
 import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
 import { sameMapZone } from './map-identity.js'
@@ -845,7 +846,18 @@ async function runAnalysis(
       noStoryChanges = next.noStoryChanges
     } else {
       const parsed = extractUnifiedDelta(content)
-      nextInternalState = applyStateDelta(seedState, parsed.statePatch)
+      const { inv, ...rest } = parsed.statePatch
+      nextInternalState = applyStateDelta(seedState, rest)
+      if (inv !== undefined) {
+        if (inv && typeof inv === 'object' && !Array.isArray(inv) && !Object.keys(inv).some(key => ['fields', 'ops', 'operations'].includes(key))) {
+          nextInternalState = applyAnalyzeState(nextInternalState, {inv})
+        } else {
+          const before = nextInternalState.sections.inv
+          nextInternalState = applyStateDelta(nextInternalState, {inv})
+          const after = nextInternalState.sections.inv
+          if (after && after !== before) validateInventorySection(after, false)
+        }
+      }
       patchedAtlas = applyMapDelta(baseMap, parsed.mapPatch)
     }
     const nextState: AtlasState = {

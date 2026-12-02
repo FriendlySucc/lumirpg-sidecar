@@ -107,6 +107,45 @@ describe('native Vexa GFX state renderers', () => {
     expect(expanded.textContent).toContain('See you tomorrow, Kris.')
   })
 
+  test('legacy item and wallet markup displays as readable notes', () => {
+    const inventory = render('inv', '<state:inv><items><item>Brass compass</item></items><wallet>40 Crowns</wallet></state:inv>')
+    expect(inventory.textContent).toContain('Brass compass')
+    expect(inventory.textContent).toContain('40 Crowns')
+    expect(inventory.textContent).not.toContain('No balances recorded')
+  })
+
+  test('inventory groups equipment, packed items and stashes and searches their contents', () => {
+    const inventory = render('inv', `<state:inv><inv>Old ferry ticket</inv><wallet><balance><currency>Crowns</currency><amount>0</amount></balance></wallet><items>
+      <item><id>coat</id><name>Raincoat</name><placement>equipped</placement><place>Outerwear</place><condition>Patched cuff</condition></item>
+      <item><id>satchel</id><name>Canvas satchel</name><category>container</category><placement>stashed</placement><place>Inn locker</place></item>
+      <item><id>tonic</id><name>Bitter tonic</name><category>consumable</category><parent>satchel</parent><quantity>3</quantity><note>From the ferry medic</note></item>
+    </items></state:inv>`)
+    expect(inventory.querySelector('[aria-label="Equipped"]')?.textContent).toContain('Raincoat')
+    const stashed = inventory.querySelector('[aria-label="Stashed"]')!
+    const bag = stashed.querySelector<HTMLDetailsElement>('details')!
+    expect(bag.open).toBe(false)
+    expect(bag.querySelector('summary')?.textContent).toContain('1 item')
+    bag.querySelector('summary')!.click()
+    expect(bag.open).toBe(true)
+    expect(bag.textContent).toContain('Inn locker')
+    expect(bag.textContent).toContain('×3')
+    expect(inventory.textContent).toContain('Old ferry ticket')
+    expect(inventory.querySelector('[aria-label="Wallet"]')?.textContent).toContain('0 Crowns')
+    const search = inventory.querySelector<HTMLInputElement>('[aria-label="Search inventory"]')!
+    search.value = 'ferry medic'
+    search.dispatchEvent(new win.Event('input') as unknown as Event)
+    expect(inventory.querySelector<HTMLElement>('[aria-label="Equipped"]')?.hidden).toBe(true)
+    expect(stashed.querySelectorAll('details[open]')).toHaveLength(2)
+    search.value = ''
+    search.dispatchEvent(new win.Event('input') as unknown as Event)
+    expect(inventory.querySelector<HTMLElement>('[aria-label="Equipped"]')?.hidden).toBe(false)
+    expect(stashed.querySelectorAll('details[open]')).toHaveLength(1)
+    search.value = 'inn locker'
+    search.dispatchEvent(new win.Event('input') as unknown as Event)
+    expect(bag.querySelector('details')?.hidden).toBe(false)
+    expect(stashed.querySelectorAll('details[open]')).toHaveLength(1)
+  })
+
   test('Inventory slots inspect full item details while Notebook stays flat', () => {
     const longInv = `<state:inv>
       <inv>41⠀eddies,⠀scratched⠀agent⠀(contacts:⠀Jessie,⠀Roman⠀Carax⠀#774-092-118),⠀canvas⠀tote⠀(containing⠀waxed⠀canvas⠀tool⠀wrap:⠀40W⠀reconditioned⠀Japanese⠀soldering⠀iron,⠀micro-bit⠀cassette),⠀Apt⠀3C⠀keycard</inv>

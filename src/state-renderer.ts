@@ -1,5 +1,6 @@
 /* ── Native Vexa-style GFX state renderers (pure safe DOM, zero innerHTML) ── */
 import { THOUGHT_QUESTIONS } from './cast-simulation.js'
+import { renderTrackedInventory } from './inventory-panel.js'
 
 export const LEDGER_ELEMENT = /^(?:(?:[\w.-]+:)?(?:details|ledger|activation)|ledger:[\w.-]+)$/i
 
@@ -1132,16 +1133,17 @@ function itemGlyph(name: string, container: boolean): string {
 }
 
 function renderInventory(root: Element, container: HTMLElement, selection: Set<string>): boolean {
+  const tracked = renderTrackedInventory(root, container, selection)
   const slots: Array<[string, string, string]> = [
     ['inv', '🎒', 'ITEMS'], ['titles', '🏷️', 'TRAITS'], ['status', '♥', 'STATUS'],
   ]
-  let matched = false
+  let matched = tracked
   for (const [tag, icon, label] of slots) {
     const val = childText(root, tag)
-    if (!val) continue
+    if (!val || (tag === 'inv' && (isEmptyVal(val) || (tracked && /^none\.?$/i.test(val))))) continue
     matched = true
     const box = el('div', 'la-flat-panel')
-    box.append(el('div', 'la-flat-badge', `${icon} ${label}`))
+    box.append(el('div', 'la-flat-badge', `${icon} ${tracked && tag === 'inv' ? 'LEGACY ITEMS' : label}`))
     const entries = splitTopLevel(val)
     const isTrait = tag === 'titles'
     if (tag === 'inv' || isTrait) {

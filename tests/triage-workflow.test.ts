@@ -56,6 +56,76 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
 }
 
+test('Rebuild, Analyze and swipe replay share structured inventory without writing the transcript', async()=>{
+  const rows = [...old]
+  const h = await harness(rows,{})
+  h.result.next = {statePatch:{inv:{items:{tonic:{name:'Bitter tonic',quantity:'3'}},wallet:{Crowns:'40'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  expect(h.requests[0].messages[1].content).toContain('"wallet":{"Crowns":"40"}')
+  rows.push(msg('u2','user','I use one tonic.'),msg('a2','assistant','You use one dose.'))
+  h.result.next = {statePatch:{inv:{items:{tonic:{quantity:'2'}},wallet:{Crowns:'33'}}},mapPatch:{}}
+  const used = await h.run()
+  expect(used.status).toBe('ready')
+  expect(used.state.lastTurnChanges).toContain('Bitter tonic: ×3 → ×2')
+  expect(used.state.lastTurnChanges).toContain('Crowns: 40 → 33')
+  expect(JSON.stringify(await h.rp())).toContain('Bitter tonic')
+  const restored = await harness(rows,Object.fromEntries(h.files))
+  rows[3] = {...rows[3],swipe_id:1,content:'The tonic stays unopened.'}
+  restored.result.next = quiet
+  const kept = await restored.run()
+  expect(kept.status).toBe('ready')
+  expect(kept.internalState.sections.inv).toContain('<quantity>3</quantity>')
+  expect(kept.internalState.sections.inv).toContain('<amount>40</amount>')
+  expect(restored.requests).toHaveLength(1)
+})
+
+test('an invalid inventory edit leaves the entire saved turn untouched', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{inv:{items:{tonic:{name:'Bitter tonic',quantity:'3'}}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const checkpoint = structuredClone(h.files.get(jsonKey))
+  h.rows.push(msg('u2','user','I wait.'),msg('a2','assistant','The sky brightens.'))
+  h.result.next = {statePatch:{world:{time:'Dawn'},inv:{items:{tonic:{quantity:'-1'}}}},mapPatch:{}}
+  expect((await h.run()).status).toBe('error')
+  expect(h.files.get(jsonKey)).toEqual(checkpoint)
+})
+
+test('the legacy Rebuild inventory envelope cannot bypass structured inventory validation', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{inv:'<state:inv><items><item><id>tonic</id><name>Bitter tonic</name><quantity>-1</quantity></item></items></state:inv>'},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('error')
+  expect(h.files.has(jsonKey)).toBe(false)
+})
+
+test('Rebuild refuses to save a prose wallet in place of structured balances', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{inv:'<state:inv><wallet>40 Crowns</wallet></state:inv>'},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('error')
+  expect(h.files.has(jsonKey)).toBe(false)
+})
+
+test('Analyze keeps legacy notes through a world-only turn and a new wallet balance', async()=>{
+  const saved = legacy()
+  const inventory = '<state:inv><items><item>Brass compass</item></items><wallet>40 Crowns</wallet></state:inv>'
+  saved.internalState.sections.inv = inventory
+  const rows = [...old,msg('u2','user','I wait.'),msg('a2','assistant','Dawn breaks.')]
+  const h = await harness(rows,{[legacyKey]:saved})
+  h.result.next = {statePatch:{world:{time:'Dawn'}},mapPatch:{}}
+  const updated = await h.run()
+  expect(updated.status).toBe('ready')
+  expect(JSON.parse(h.requests[0].messages[1].content).atlas.state.inv.legacyInventory).toEqual(['Brass compass','40 Crowns'])
+  expect(updated.internalState.sections.inv).toBe(inventory)
+  expect(h.files.get(legacyKey)).toEqual(saved)
+
+  rows.push(msg('u3','user','I buy a ticket.'),msg('a3','assistant','You have two Transit tokens left.'))
+  h.result.next = {statePatch:{inv:{wallet:{'Transit tokens':'2'}}},mapPatch:{}}
+  expect((await h.run()).status).toBe('ready')
+  const reloaded = await harness(rows,Object.fromEntries(h.files))
+  const snapshot = (await reloaded.init()).internalState.sections.inv
+  expect(snapshot).toContain('<wallet>40 Crowns</wallet>')
+  expect(snapshot).toContain('<currency>Transit tokens</currency><amount>2</amount>')
+})
+
 test('latest swipes reuse the persisted pre-reply checkpoint until the next turn commits', async()=>{
   const rows = [...old,msg('u2','user','I look around.'),msg('a2','assistant','You find a ruby.')]
   const initial = await harness(rows)

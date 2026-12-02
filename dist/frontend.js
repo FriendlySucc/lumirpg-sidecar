@@ -362,6 +362,226 @@ var CAST_THOUGHTS_RULES = `Thoughts are private in-character simulation answers,
 ${THOUGHT_QUESTIONS.map(([field, , question]) => `${field}: ${question}`).join(`
 `)}`;
 
+// src/inventory-contract.ts
+var ITEM_FIELDS = ["name", "category", "quantity", "placement", "place", "parent", "condition", "note"];
+var ITEM_CATEGORIES = ["gear", "consumable", "tool", "document", "material", "container", "other"];
+var ITEM_PLACEMENTS = ["carried", "equipped", "stashed"];
+var INVENTORY_FORMAT = `Inventory (statePatch.inv): {"items":{"satchel":{"name":"Canvas satchel","category":"container","placement":"carried"},"tonic":{"name":"Bitter tonic","category":"consumable","quantity":"3","parent":"satchel"}},"wallet":{"Crowns":"40"}}. Item keys are stable local IDs: lowercase ASCII letters, digits and hyphens (1–64 characters, start with a letter). Existing items patch only changed fields; a new item needs name. Item fields: ${ITEM_FIELDS.join(", ")}. category: ${ITEM_CATEGORIES.join(" / ")}. placement: ${ITEM_PLACEMENTS.join(" / ")}; omit if unknown. place is an exact slot or stash label if known. parent is an existing or same-patch container ID; send "" to unpack. Nested items inherit the container's placement; omit their own placement and place (send "" to clear them when packing). Clear any optional field with "". quantity is a positive whole number as a string; leave it unset if exact count is unknown. Remove a confirmed spent/lost/transferred item with null under its exact item ID; move or remove its contents explicitly in the same patch. Wallet values are exact nonnegative decimal strings by currency name, no symbols or separators; zero is a valid balance. Reuse the exact saved currency name. Omit unknown balances; never invent one to calculate a price. Only remove a wallet entry with null to correct invalidated information. Do not edit titles or status unless supported.
+During reconstruction, reconcile acquisitions, losses, spend, equipment and stash changes chronologically; record only current possessions/balances. During updates leave unaffected items and balances untouched. A plan, temporary handling, item mention, or offered price is not an inventory change. Do not invent capacity, condition, rarity, slots, amounts, or auto-equip. The legacyInventory array is read-only reference from older markup. Do not echo it in a patch or duplicate its entries; use Rebuild for a full conversion from the transcript. If converting a confirmed entry from the editable legacy inv.inv string, remove just that entry from the string in the same patch and preserve every unrelated entry (use "None" only if no entries remain).`;
+
+// src/inventory-panel.ts
+var GROUPS = [...ITEM_PLACEMENTS, "unknown"];
+var LABELS = { equipped: "Equipped", carried: "Carried", stashed: "Stashed", unknown: "Placement not recorded" };
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className)
+    node.className = className;
+  if (text !== undefined)
+    node.textContent = text;
+  return node;
+}
+function children(root, tag) {
+  return root ? Array.from(root.children).filter((node) => node.tagName === tag) : [];
+}
+function field(node, tag) {
+  const matches = children(node, tag);
+  return matches.length === 1 && !matches[0].children.length ? (matches[0].textContent ?? "").replaceAll("⠀", " ").trim() : "";
+}
+function renderTrackedInventory(root, mount, selection) {
+  const legacy = [];
+  const select = (tag, rowTag, identity) => {
+    let selected;
+    for (const table of children(root, tag)) {
+      const keys = new Set;
+      const hasProse = Array.from(table.childNodes).some((node) => (node.nodeType === 3 || node.nodeType === 4) && node.textContent?.replaceAll("⠀", " ").trim());
+      const canonical = !hasProse && Array.from(table.children).every((row) => {
+        const key = field(row, identity);
+        if (row.tagName !== rowTag || !key || ["__proto__", "constructor", "prototype"].includes(key) || keys.has(key))
+          return false;
+        keys.add(key);
+        return true;
+      });
+      if (canonical && !selected)
+        selected = table;
+      else {
+        const text = table.textContent?.replaceAll("⠀", " ").trim();
+        if (text)
+          legacy.push(text);
+      }
+    }
+    return selected;
+  };
+  const items = select("items", "item", "id"), wallet = select("wallet", "balance", "currency");
+  if (!items && !wallet && !legacy.length)
+    return false;
+  const panel = el("section", "la-pack");
+  panel.setAttribute("aria-label", "Tracked inventory");
+  const records = new Map;
+  for (const node of children(items, "item")) {
+    const id = field(node, "id");
+    const item = Object.fromEntries(ITEM_FIELDS.map((key) => [key, field(node, key)]));
+    if (id && item.name)
+      records.set(id, item);
+  }
+  const heading = el("div", "la-pack-head");
+  heading.append(el("strong", undefined, "Inventory"), el("span", "la-pack-muted", `${records.size} item ${records.size === 1 ? "record" : "records"}`));
+  panel.append(heading);
+  if (wallet) {
+    const balances = el("div", "la-inv-currency-row");
+    balances.setAttribute("role", "group");
+    balances.setAttribute("aria-label", "Wallet");
+    balances.append(el("strong", "la-inv-wallet-label", "Wallet"));
+    const chips = el("div", "la-pack-balances");
+    for (const node of children(wallet, "balance")) {
+      const currency = field(node, "currency"), amount = field(node, "amount");
+      if (currency && /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(amount))
+        chips.append(el("span", "la-inv-currency", `${amount} ${currency}`));
+    }
+    if (!chips.childElementCount)
+      chips.append(el("span", "la-pack-muted", "No balances recorded."));
+    balances.append(chips);
+    panel.append(balances);
+  }
+  if (legacy.length) {
+    const notes = el("section", "la-pack-group");
+    notes.setAttribute("aria-label", "Legacy inventory notes");
+    const list = el("ul", "la-inv-sublist");
+    for (const text of legacy)
+      list.append(el("li", undefined, text));
+    notes.append(el("h4", "la-pack-label", "Legacy inventory notes"), list);
+    panel.append(notes);
+  }
+  if (!records.size) {
+    panel.append(el("p", "la-pack-muted", "No individually tracked items."));
+    mount.append(panel);
+    return true;
+  }
+  const search = el("input", "la-pack-search");
+  search.type = "search";
+  search.placeholder = "Find tracked items…";
+  search.setAttribute("aria-label", "Search inventory");
+  const searchKey = "inventory-query:";
+  const oldSearch = [...selection].find((key) => key.startsWith(searchKey));
+  search.value = oldSearch?.slice(searchKey.length) ?? "";
+  const result = el("p", "la-pack-muted");
+  result.setAttribute("role", "status");
+  panel.append(search, result);
+  const groups = new Map;
+  for (const key of GROUPS) {
+    const section = el("section", "la-pack-group");
+    section.setAttribute("aria-label", LABELS[key]);
+    const list = el("div", "la-pack-list");
+    section.append(el("h4", "la-pack-label", LABELS[key]), list);
+    groups.set(key, { section, list });
+    panel.append(section);
+  }
+  const packed = new Map;
+  for (const [id, item] of [...records].sort((a, b) => a[1].name.localeCompare(b[1].name))) {
+    const parent = records.has(item.parent) ? item.parent : "";
+    const siblings = packed.get(parent) ?? [];
+    siblings.push(id);
+    packed.set(parent, siblings);
+  }
+  const cards = new Map;
+  const addCard = (id, group, list, parent, depth) => {
+    if (cards.has(id))
+      return;
+    const item = records.get(id);
+    const contents = packed.get(id) ?? [];
+    const detail = el("details", "la-pack-item");
+    const summary = el("summary", "la-pack-summary");
+    const symbol = el("span", "la-pack-symbol", item.category === "container" ? "▣" : item.category === "consumable" ? "✦" : item.category === "document" ? "▤" : "◇");
+    symbol.setAttribute("aria-hidden", "true");
+    const label = el("span", "la-pack-identity");
+    label.append(el("strong", undefined, item.name));
+    const meta = [item.place, contents.length ? `${contents.length} ${contents.length === 1 ? "item" : "items"} inside` : item.category].filter(Boolean).join(" · ");
+    if (meta)
+      label.append(el("span", "la-pack-muted", meta));
+    summary.append(symbol, label);
+    if (/^[1-9]\d*$/.test(item.quantity))
+      summary.append(el("span", "la-inv-quantity", `×${item.quantity}`));
+    const chevron = el("span", "la-pack-chevron", "›");
+    chevron.setAttribute("aria-hidden", "true");
+    summary.append(chevron);
+    const body = el("div", "la-pack-body");
+    if (item.condition)
+      body.append(el("p", undefined, `Condition: ${item.condition}`));
+    if (item.note)
+      body.append(el("p", undefined, item.note));
+    cards.set(id, { detail, group, parent, text: [...Object.values(item), LABELS[group], records.get(parent)?.name].join(" ").toLowerCase() });
+    if (contents.length && depth < 16) {
+      const nested = el("div", "la-pack-list la-pack-nested");
+      for (const child of contents)
+        addCard(child, group, nested, id, depth + 1);
+      if (nested.childElementCount)
+        body.append(nested);
+    }
+    if (!body.childElementCount)
+      body.append(el("p", "la-pack-muted", "No additional details recorded."));
+    const key = `inventory-record:${id}`;
+    summary.addEventListener("click", (event) => {
+      event.preventDefault();
+      detail.open = !detail.open;
+      if (!search.value.trim()) {
+        if (detail.open)
+          selection.add(key);
+        else
+          selection.delete(key);
+      }
+    });
+    detail.append(summary, body);
+    list.append(detail);
+  };
+  for (const id of packed.get("") ?? []) {
+    const placement = records.get(id).placement;
+    const group = Object.hasOwn(LABELS, placement) ? placement : "unknown";
+    addCard(id, group, groups.get(group).list, "", 0);
+  }
+  for (const id of records.keys())
+    if (!cards.has(id))
+      addCard(id, "unknown", groups.get("unknown").list, "", 0);
+  const filter = () => {
+    const query = search.value.trim().toLowerCase();
+    const matches = new Set, ancestors = new Set;
+    if (query)
+      for (const [id, card] of cards) {
+        if (!card.text.includes(query))
+          continue;
+        matches.add(id);
+        let parent = card.parent;
+        while (parent && !ancestors.has(parent)) {
+          ancestors.add(parent);
+          parent = cards.get(parent)?.parent ?? "";
+        }
+      }
+    const shown = new Set;
+    const inMatchedContainer = new Set;
+    for (const [id, { detail, group, parent }] of cards) {
+      if (query && parent && (matches.has(parent) || inMatchedContainer.has(parent)))
+        inMatchedContainer.add(id);
+      detail.hidden = Boolean(query && !(matches.has(id) || ancestors.has(id) || inMatchedContainer.has(id)));
+      detail.open = query ? matches.has(id) || ancestors.has(id) : selection.has(`inventory-record:${id}`);
+      if (!detail.hidden)
+        shown.add(group);
+    }
+    for (const [key, { section }] of groups)
+      section.hidden = !shown.has(key);
+    result.hidden = !query;
+    result.textContent = matches.size ? `${matches.size} ${matches.size === 1 ? "match" : "matches"}` : "No tracked items match.";
+  };
+  search.addEventListener("input", () => {
+    for (const key of selection)
+      if (key.startsWith(searchKey))
+        selection.delete(key);
+    if (search.value)
+      selection.add(searchKey + search.value);
+    filter();
+  });
+  filter();
+  mount.append(panel);
+  return true;
+}
+
 // src/state-renderer.ts
 var LEDGER_ELEMENT = /^(?:(?:[\w.-]+:)?(?:details|ledger|activation)|ledger:[\w.-]+)$/i;
 var BRAILLE_SPACE = /\u2800+/g;
@@ -374,7 +594,7 @@ function isEmptyVal(val) {
   const t = normText(val);
   return !t || t === "∅" || t === "Ø" || t === "—" || t === "-";
 }
-function el(tag, className, text) {
+function el2(tag, className, text) {
   const node = document.createElement(tag);
   if (className)
     node.className = className;
@@ -420,26 +640,26 @@ function childrenByTag(parent, tag) {
 }
 function makeCollapsibleCard(opts, buildBody) {
   const isExpanded = opts.expandedCards.has(opts.cardId);
-  const card = el("div", `la-card${isExpanded ? " la-card-open" : ""}`);
-  const head = el("div", `la-card-head${isExpanded ? " la-expanded" : ""}`);
+  const card = el2("div", `la-card${isExpanded ? " la-card-open" : ""}`);
+  const head = el2("div", `la-card-head${isExpanded ? " la-expanded" : ""}`);
   head.setAttribute("role", "button");
   head.setAttribute("tabindex", "0");
   head.setAttribute("aria-expanded", String(isExpanded));
-  const chevron = el("span", "la-card-chevron", isExpanded ? "▾" : "▸");
-  const iconEl = el("span", "la-card-icon", opts.icon);
+  const chevron = el2("span", "la-card-chevron", isExpanded ? "▾" : "▸");
+  const iconEl = el2("span", "la-card-icon", opts.icon);
   if (opts.accentColor)
     iconEl.style.color = opts.accentColor;
-  const nameWrap = el("span", "la-card-name");
+  const nameWrap = el2("span", "la-card-name");
   nameWrap.append(document.createTextNode(opts.title));
   if (opts.titleCode) {
-    nameWrap.append(document.createTextNode(" "), el("code", "la-loc-id", opts.titleCode));
+    nameWrap.append(document.createTextNode(" "), el2("code", "la-loc-id", opts.titleCode));
   }
   head.append(chevron, iconEl, nameWrap);
   if (opts.badge)
-    head.append(el("span", "la-card-badge", opts.badge));
+    head.append(el2("span", "la-card-badge", opts.badge));
   card.append(head);
   if (isExpanded) {
-    const body = el("div", "la-card-body");
+    const body = el2("div", "la-card-body");
     buildBody(body);
     card.append(body);
   }
@@ -460,7 +680,7 @@ function makeCollapsibleCard(opts, buildBody) {
   return card;
 }
 function renderEmpty(container, label) {
-  container.append(el("p", "la-subtitle", `No ${label.toLowerCase()} data available.`));
+  container.append(el2("p", "la-subtitle", `No ${label.toLowerCase()} data available.`));
 }
 function renderWorld(root, container) {
   const ct = childText(root, "ct");
@@ -477,29 +697,29 @@ function renderWorld(root, container) {
   if (!ct && !loc && !time && !room && !userPos && !entries && !obstacles && !audio && !pacing) {
     return false;
   }
-  const hud = el("div", "la-world-hud");
+  const hud = el2("div", "la-world-hud");
   if (ct || loc || time || date || weather || pacing) {
-    const bar = el("div", "la-world-bar");
+    const bar = el2("div", "la-world-bar");
     if (ct)
-      bar.append(el("span", "la-world-pill la-world-ct", `CT ${ct}`));
+      bar.append(el2("span", "la-world-pill la-world-ct", `CT ${ct}`));
     if (time)
-      bar.append(el("span", "la-world-pill", `\uD83D\uDD50 ${time}`));
+      bar.append(el2("span", "la-world-pill", `\uD83D\uDD50 ${time}`));
     if (date)
-      bar.append(el("span", "la-world-pill", `\uD83D\uDCC5 ${date}`));
+      bar.append(el2("span", "la-world-pill", `\uD83D\uDCC5 ${date}`));
     if (loc)
-      bar.append(el("span", "la-world-pill", `\uD83D\uDCCD ${loc}`));
+      bar.append(el2("span", "la-world-pill", `\uD83D\uDCCD ${loc}`));
     if (weather)
-      bar.append(el("span", "la-world-pill", `\uD83C\uDF25 ${weather}`));
+      bar.append(el2("span", "la-world-pill", `\uD83C\uDF25 ${weather}`));
     if (pacing)
-      bar.append(el("span", "la-world-pill la-world-pacing", `⏱ ${pacing}`));
+      bar.append(el2("span", "la-world-pill la-world-pacing", `⏱ ${pacing}`));
     hud.append(bar);
   }
   const addPanel = (icon, label, val, highlight = false) => {
     if (!val)
       return;
-    const box = el("div", `la-flat-panel${highlight ? " la-flat-highlight" : ""}`);
-    box.append(el("div", "la-flat-badge", `${icon} ${label}`));
-    box.append(el("div", "la-flat-text", val));
+    const box = el2("div", `la-flat-panel${highlight ? " la-flat-highlight" : ""}`);
+    box.append(el2("div", "la-flat-badge", `${icon} ${label}`));
+    box.append(el2("div", "la-flat-text", val));
     hud.append(box);
   };
   addPanel("\uD83D\uDC64", "POSITION", userPos, true);
@@ -523,7 +743,7 @@ function renderOnScreen(root, container, expandedCards, onToggle) {
   if (!entries.length) {
     const t = normText(root.textContent);
     if (isEmptyVal(t)) {
-      container.append(el("p", "la-subtitle", "Nobody else on-screen right now."));
+      container.append(el2("p", "la-subtitle", "Nobody else on-screen right now."));
       return true;
     }
     return false;
@@ -548,15 +768,15 @@ function renderOnScreen(root, container, expandedCards, onToggle) {
       onToggle
     }, (body) => {
       if (parrott || tfdy) {
-        const bar = el("div", "la-meta-bar");
+        const bar = el2("div", "la-meta-bar");
         if (parrott)
-          bar.append(el("span", "la-meta-chip", parrott));
+          bar.append(el2("span", "la-meta-chip", parrott));
         if (tfdy)
-          bar.append(el("span", "la-meta-chip la-meta-mono", tfdy));
+          bar.append(el2("span", "la-meta-chip la-meta-mono", tfdy));
         body.append(bar);
       }
       if (residual)
-        body.append(el("div", "la-card-subtext", residual));
+        body.append(el2("div", "la-card-subtext", residual));
       for (const [k, v] of [
         ["AGENDA", agenda],
         ["WHY", why],
@@ -565,8 +785,8 @@ function renderOnScreen(root, container, expandedCards, onToggle) {
       ]) {
         if (!v)
           continue;
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", k), el("div", "la-card-detail-text", v));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", k), el2("div", "la-card-detail-text", v));
         body.append(row);
       }
     });
@@ -598,13 +818,13 @@ function renderOffScreen(root, container, expandedCards, onToggle) {
       onToggle
     }, (body) => {
       if (loc)
-        body.append(el("div", "la-card-location", `\uD83D\uDCCD ${loc}`));
+        body.append(el2("div", "la-card-location", `\uD83D\uDCCD ${loc}`));
       if (mood || tfdy) {
-        const bar = el("div", "la-meta-bar");
+        const bar = el2("div", "la-meta-bar");
         if (mood)
-          bar.append(el("span", "la-meta-chip", mood));
+          bar.append(el2("span", "la-meta-chip", mood));
         if (tfdy)
-          bar.append(el("span", "la-meta-chip la-meta-mono", tfdy));
+          bar.append(el2("span", "la-meta-chip la-meta-mono", tfdy));
         body.append(bar);
       }
       for (const [k, v] of [
@@ -615,8 +835,8 @@ function renderOffScreen(root, container, expandedCards, onToggle) {
       ]) {
         if (!v)
           continue;
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", k), el("div", "la-card-detail-text", v));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", k), el2("div", "la-card-detail-text", v));
         body.append(row);
       }
     });
@@ -664,10 +884,10 @@ function renderLocations(root, container, expandedCards, onToggle) {
         ["Anchor", anchor]
       ].filter(([, v]) => Boolean(v));
       if (metaPairs.length) {
-        const gridEl = el("div", "la-kv-grid");
+        const gridEl = el2("div", "la-kv-grid");
         for (const [k, v] of metaPairs) {
-          const cell = el("div", "la-kv-cell");
-          cell.append(el("div", "la-kv-k", k), el("div", "la-kv-v", v));
+          const cell = el2("div", "la-kv-cell");
+          cell.append(el2("div", "la-kv-k", k), el2("div", "la-kv-v", v));
           gridEl.append(cell);
         }
         body.append(gridEl);
@@ -680,12 +900,12 @@ function renderLocations(root, container, expandedCards, onToggle) {
       ]) {
         if (!v || isEmptyVal(v))
           continue;
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", k), el("div", "la-card-detail-text", v));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", k), el2("div", "la-card-detail-text", v));
         body.append(row);
       }
       if (updated)
-        body.append(el("div", "la-card-footer", `Updated: ${updated}`));
+        body.append(el2("div", "la-card-footer", `Updated: ${updated}`));
     });
     container.append(card);
   }
@@ -712,14 +932,14 @@ function renderEntityMemory(root, container, expandedCards, onToggle) {
         if (!raw)
           continue;
         const match = raw.match(/^([\s\S]*?)\s*\|\s*T:\s*([^|]+?)\s*\|\s*V:\s*([^|]+?)\s*\|\s*C:\s*(.+)$/);
-        const item = el("div", "la-mem-entry");
+        const item = el2("div", "la-mem-entry");
         if (match) {
-          item.append(el("div", "la-mem-fact", match[1].trim()));
-          const meta = el("div", "la-meta-bar");
-          meta.append(el("span", "la-meta-chip", `\uD83D\uDD50 ${match[2].trim()}`), el("span", "la-meta-chip", `\uD83D\uDC41 ${match[3].trim()}`), el("span", "la-meta-chip la-mem-cert", match[4].trim()));
+          item.append(el2("div", "la-mem-fact", match[1].trim()));
+          const meta = el2("div", "la-meta-bar");
+          meta.append(el2("span", "la-meta-chip", `\uD83D\uDD50 ${match[2].trim()}`), el2("span", "la-meta-chip", `\uD83D\uDC41 ${match[3].trim()}`), el2("span", "la-meta-chip la-mem-cert", match[4].trim()));
           item.append(meta);
         } else {
-          item.append(el("div", "la-mem-fact", raw));
+          item.append(el2("div", "la-mem-fact", raw));
         }
         body.append(item);
       }
@@ -751,11 +971,11 @@ function renderEntityProfile(root, container, expandedCards, onToggle) {
       onToggle
     }, (body) => {
       if (fontColor) {
-        const row = el("div", "la-color-row");
-        const dot = el("span", "la-color-swatch");
+        const row = el2("div", "la-color-row");
+        const dot = el2("span", "la-color-swatch");
         if (swatchHex)
           dot.style.background = swatchHex;
-        row.append(dot, el("span", "la-kv-k", "Font color"), el("code", "la-loc-id", fontColor));
+        row.append(dot, el2("span", "la-kv-k", "Font color"), el2("code", "la-loc-id", fontColor));
         body.append(row);
       }
       for (const [k, v] of [
@@ -766,8 +986,8 @@ function renderEntityProfile(root, container, expandedCards, onToggle) {
       ]) {
         if (!v)
           continue;
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", k), el("div", "la-card-detail-text", v));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", k), el2("div", "la-card-detail-text", v));
         body.append(row);
       }
     });
@@ -796,10 +1016,10 @@ function renderThoughts(root, container, expandedCards, onToggle) {
         if (!answer)
           continue;
         idx++;
-        const qa = el("div", `la-qa-card ${idx % 2 === 0 ? "la-qa-even" : "la-qa-odd"}`);
-        const qHead = el("div", "la-qa-head");
-        qHead.append(el("span", "la-qa-badge", qLabel), el("span", "la-qa-question", question));
-        qa.append(qHead, el("div", "la-qa-answer", answer));
+        const qa = el2("div", `la-qa-card ${idx % 2 === 0 ? "la-qa-even" : "la-qa-odd"}`);
+        const qHead = el2("div", "la-qa-head");
+        qHead.append(el2("span", "la-qa-badge", qLabel), el2("span", "la-qa-question", question));
+        qa.append(qHead, el2("div", "la-qa-answer", answer));
         body.append(qa);
       }
     });
@@ -857,46 +1077,46 @@ function renderDams(root, container, expandedCards, onToggle) {
       expandedCards,
       onToggle
     }, (body) => {
-      const topRow = el("div", "la-dam-top");
-      const sluiceBox = el("div", "la-dam-block");
-      sluiceBox.append(el("div", "la-dam-block-title", "SLUICES"));
+      const topRow = el2("div", "la-dam-top");
+      const sluiceBox = el2("div", "la-dam-block");
+      sluiceBox.append(el2("div", "la-dam-block-title", "SLUICES"));
       for (const [label, st] of [["E · EMOTION", eSluice], ["L · LANGUAGE", lSluice]]) {
-        const row = el("div", "la-dam-ctrl");
-        row.append(el("div", "la-dam-ctrl-name", label));
-        const opts = el("div", "la-dam-opts");
+        const row = el2("div", "la-dam-ctrl");
+        row.append(el2("div", "la-dam-ctrl-name", label));
+        const opts = el2("div", "la-dam-opts");
         const isOpen = st === "open" || st === "o";
         const isSealed = st === "sealed" || st === "s";
-        opts.append(el("span", `la-dam-opt${isSealed ? " la-opt-amber" : ""}`, "SEALED"), el("span", `la-dam-opt${isOpen ? " la-opt-green" : ""}`, "OPEN"));
+        opts.append(el2("span", `la-dam-opt${isSealed ? " la-opt-amber" : ""}`, "SEALED"), el2("span", `la-dam-opt${isOpen ? " la-opt-green" : ""}`, "OPEN"));
         row.append(opts);
         sluiceBox.append(row);
       }
       topRow.append(sluiceBox);
-      const flagBox = el("div", "la-dam-block");
-      flagBox.append(el("div", "la-dam-block-title", "FLAGS"));
+      const flagBox = el2("div", "la-dam-block");
+      flagBox.append(el2("div", "la-dam-block-title", "FLAGS"));
       for (const [label, active] of [["CLASH", isClash], ["TENSION", isTension]]) {
-        const row = el("div", "la-dam-ctrl");
-        row.append(el("div", "la-dam-ctrl-name", label));
-        const opts = el("div", "la-dam-opts");
-        opts.append(el("span", `la-dam-opt${!active ? " la-opt-neutral" : ""}`, "NO"), el("span", `la-dam-opt${active ? " la-opt-red" : ""}`, "YES"));
+        const row = el2("div", "la-dam-ctrl");
+        row.append(el2("div", "la-dam-ctrl-name", label));
+        const opts = el2("div", "la-dam-opts");
+        opts.append(el2("span", `la-dam-opt${!active ? " la-opt-neutral" : ""}`, "NO"), el2("span", `la-dam-opt${active ? " la-opt-red" : ""}`, "YES"));
         row.append(opts);
         flagBox.append(row);
       }
       topRow.append(flagBox);
       body.append(topRow);
-      const filterBox = el("div", "la-dam-block");
-      filterBox.append(el("div", "la-dam-block-title", "FILTERS · HARD / CRACKED / RESTRICTED / OPEN"));
-      const grid = el("div", "la-dam-filter-grid");
+      const filterBox = el2("div", "la-dam-block");
+      filterBox.append(el2("div", "la-dam-block-title", "FILTERS · HARD / CRACKED / RESTRICTED / OPEN"));
+      const grid = el2("div", "la-dam-filter-grid");
       for (const f of filterItems) {
-        const cell = el("div", "la-dam-filter-cell");
-        const head = el("div", "la-dam-filter-head");
-        head.append(el("span", "la-dam-ctrl-name", f.name));
+        const cell = el2("div", "la-dam-filter-cell");
+        const head = el2("div", "la-dam-filter-head");
+        head.append(el2("span", "la-dam-ctrl-name", f.name));
         if (f.note)
-          head.append(el("span", "la-dam-counter", f.note));
+          head.append(el2("span", "la-dam-counter", f.note));
         cell.append(head);
-        const opts = el("div", "la-dam-opts la-dam-opts-4");
+        const opts = el2("div", "la-dam-opts la-dam-opts-4");
         for (const opt of ["HARD", "CRACK", "LIMIT", "OPEN"]) {
           const activeClass = f.state !== opt ? "" : opt === "HARD" ? " la-opt-red" : opt === "CRACK" ? " la-opt-amber" : opt === "LIMIT" ? " la-opt-blue" : " la-opt-green";
-          opts.append(el("span", `la-dam-opt${activeClass}`, opt));
+          opts.append(el2("span", `la-dam-opt${activeClass}`, opt));
         }
         cell.append(opts);
         grid.append(cell);
@@ -904,8 +1124,8 @@ function renderDams(root, container, expandedCards, onToggle) {
       filterBox.append(grid);
       body.append(filterBox);
       if (intentRaw) {
-        const intentEl = el("div", "la-dam-intent");
-        intentEl.append(el("span", "la-dam-intent-label", "\uD83C\uDFAF INTENT "), el("span", "la-dam-intent-text", intentRaw));
+        const intentEl = el2("div", "la-dam-intent");
+        intentEl.append(el2("span", "la-dam-intent-label", "\uD83C\uDFAF INTENT "), el2("span", "la-dam-intent-text", intentRaw));
         body.append(intentEl);
       }
     });
@@ -979,42 +1199,42 @@ function renderPairs(root, container, expandedCards, onToggle) {
       onToggle
     }, (body) => {
       if (eVal || lVal || gateVal) {
-        const chips = el("div", "la-meta-bar");
+        const chips = el2("div", "la-meta-bar");
         if (eVal)
-          chips.append(el("span", "la-meta-chip", `E · ${eVal}`));
+          chips.append(el2("span", "la-meta-chip", `E · ${eVal}`));
         if (lVal)
-          chips.append(el("span", "la-meta-chip", `L · ${lVal}`));
+          chips.append(el2("span", "la-meta-chip", `L · ${lVal}`));
         if (gateVal)
-          chips.append(el("span", "la-meta-chip", `Gate · ${gateVal}`));
+          chips.append(el2("span", "la-meta-chip", `Gate · ${gateVal}`));
         body.append(chips);
       }
       const hasVexaAxis = tokens.size > 0 && PAIR_AXES.some((a) => tokens.has(normPairEmoji(a.negEmoji)) || tokens.has(normPairEmoji(a.posEmoji)));
       if (hasVexaAxis) {
-        const stack = el("div", "la-axis-stack");
+        const stack = el2("div", "la-axis-stack");
         for (const axis of PAIR_AXES) {
           const neg = tokens.get(normPairEmoji(axis.negEmoji)) ?? { val: 0, acc: "0" };
           const pos = tokens.get(normPairEmoji(axis.posEmoji)) ?? { val: 0, acc: "0" };
-          const row = el("div", "la-axis-row");
-          const labels = el("div", "la-axis-labels");
-          const leftLbl = el("span", "la-axis-side la-axis-neg");
+          const row = el2("div", "la-axis-row");
+          const labels = el2("div", "la-axis-labels");
+          const leftLbl = el2("span", "la-axis-side la-axis-neg");
           leftLbl.style.color = axis.negColor;
-          leftLbl.append(document.createTextNode(`${axis.negEmoji} ${axis.negLabel} `), el("strong", undefined, String(neg.val)), el("small", "la-axis-acc", ` acc ${neg.acc}`));
-          const rightLbl = el("span", "la-axis-side la-axis-pos");
+          leftLbl.append(document.createTextNode(`${axis.negEmoji} ${axis.negLabel} `), el2("strong", undefined, String(neg.val)), el2("small", "la-axis-acc", ` acc ${neg.acc}`));
+          const rightLbl = el2("span", "la-axis-side la-axis-pos");
           rightLbl.style.color = axis.posColor;
-          rightLbl.append(document.createTextNode(`${axis.posEmoji} ${axis.posLabel} `), el("strong", undefined, String(pos.val)), el("small", "la-axis-acc", ` acc ${pos.acc}`));
+          rightLbl.append(document.createTextNode(`${axis.posEmoji} ${axis.posLabel} `), el2("strong", undefined, String(pos.val)), el2("small", "la-axis-acc", ` acc ${pos.acc}`));
           labels.append(leftLbl, rightLbl);
-          const track = el("div", "la-axis-track");
-          const negHalf = el("div", "la-axis-half la-axis-half-neg");
-          const negFill = el("div", "la-axis-fill");
+          const track = el2("div", "la-axis-track");
+          const negHalf = el2("div", "la-axis-half la-axis-half-neg");
+          const negFill = el2("div", "la-axis-fill");
           negFill.style.width = `${Math.min(100, Math.max(0, neg.val) * 6.5)}%`;
           negFill.style.background = axis.negColor;
           negHalf.append(negFill);
-          const posHalf = el("div", "la-axis-half la-axis-half-pos");
-          const posFill = el("div", "la-axis-fill");
+          const posHalf = el2("div", "la-axis-half la-axis-half-pos");
+          const posFill = el2("div", "la-axis-fill");
           posFill.style.width = `${Math.min(100, Math.max(0, pos.val) * 6.5)}%`;
           posFill.style.background = axis.posColor;
           posHalf.append(posFill);
-          track.append(negHalf, el("div", "la-axis-center"), posHalf);
+          track.append(negHalf, el2("div", "la-axis-center"), posHalf);
           row.append(labels, track);
           stack.append(row);
         }
@@ -1023,13 +1243,13 @@ function renderPairs(root, container, expandedCards, onToggle) {
         const fallbackStats = parseFallbackMatrixStats(matrixRaw);
         if (fallbackStats.length > 0) {
           const maxStat = Math.max(10, ...fallbackStats.map((s) => Math.abs(s.val)));
-          const grid = el("div", "la-stat-grid");
+          const grid = el2("div", "la-stat-grid");
           for (const stat of fallbackStats) {
-            const cell = el("div", "la-stat-cell");
-            const head = el("div", "la-stat-head");
-            head.append(el("span", undefined, stat.icon), el("strong", undefined, String(stat.val)));
-            const track = el("div", "la-stat-track");
-            const fill = el("div", "la-stat-fill");
+            const cell = el2("div", "la-stat-cell");
+            const head = el2("div", "la-stat-head");
+            head.append(el2("span", undefined, stat.icon), el2("strong", undefined, String(stat.val)));
+            const track = el2("div", "la-stat-track");
+            const fill = el2("div", "la-stat-fill");
             fill.style.width = `${Math.min(100, Math.max(4, Math.abs(stat.val) / maxStat * 100))}%`;
             track.append(fill);
             cell.append(head, track);
@@ -1037,11 +1257,11 @@ function renderPairs(root, container, expandedCards, onToggle) {
           }
           body.append(grid);
         } else {
-          body.append(el("div", "la-card-detail-text", matrixRaw));
+          body.append(el2("div", "la-card-detail-text", matrixRaw));
         }
       }
       if (wallRaw && !isEmptyVal(wallRaw)) {
-        body.append(el("div", "la-card-footer", `Wall: ${wallRaw}`));
+        body.append(el2("div", "la-card-footer", `Wall: ${wallRaw}`));
       }
     });
     container.append(card);
@@ -1103,41 +1323,41 @@ function renderReputation(root, container, expandedCards, onToggle) {
       expandedCards,
       onToggle
     }, (body) => {
-      const meter = el("div", "la-rep-meter");
-      const head = el("div", "la-rep-head");
-      const tierEl = el("span", "la-rep-tier", tierLabel);
+      const meter = el2("div", "la-rep-meter");
+      const head = el2("div", "la-rep-head");
+      const tierEl = el2("span", "la-rep-tier", tierLabel);
       tierEl.style.color = color;
       const scoreText = `${score > 0 ? "+" : ""}${score}${estimated ? " (est.)" : ""}`;
-      head.append(tierEl, el("span", "la-rep-score", scoreText));
-      const track = el("div", "la-axis-track");
-      const negHalf = el("div", "la-axis-half la-axis-half-neg");
-      const negFill = el("div", "la-axis-fill");
+      head.append(tierEl, el2("span", "la-rep-score", scoreText));
+      const track = el2("div", "la-axis-track");
+      const negHalf = el2("div", "la-axis-half la-axis-half-neg");
+      const negFill = el2("div", "la-axis-fill");
       negFill.style.width = score < 0 ? `${Math.min(100, Math.abs(score) / 1000 * 100)}%` : "0%";
       negFill.style.background = color;
       negHalf.append(negFill);
-      const posHalf = el("div", "la-axis-half la-axis-half-pos");
-      const posFill = el("div", "la-axis-fill");
+      const posHalf = el2("div", "la-axis-half la-axis-half-pos");
+      const posFill = el2("div", "la-axis-fill");
       posFill.style.width = score > 0 ? `${Math.min(100, score / 1000 * 100)}%` : "0%";
       posFill.style.background = color;
       posHalf.append(posFill);
-      track.append(negHalf, el("div", "la-axis-center"), posHalf);
-      const scale = el("div", "la-rep-scale");
-      scale.append(el("span", undefined, "-1000"), el("span", undefined, "0"), el("span", undefined, "+1000"));
+      track.append(negHalf, el2("div", "la-axis-center"), posHalf);
+      const scale = el2("div", "la-rep-scale");
+      scale.append(el2("span", undefined, "-1000"), el2("span", undefined, "0"), el2("span", undefined, "+1000"));
       meter.append(head, track, scale);
       body.append(meter);
       if (standingRaw && standingRaw !== tierLabel) {
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", "STANDING"), el("div", "la-card-detail-text", standingRaw));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", "STANDING"), el2("div", "la-card-detail-text", standingRaw));
         body.append(row);
       }
       if (noteRaw) {
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", "NOTES"), el("div", "la-card-detail-text", noteRaw));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", "NOTES"), el2("div", "la-card-detail-text", noteRaw));
         body.append(row);
       }
       if (buffRaw) {
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", "EFFECT"), el("div", "la-card-detail-text", buffRaw));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", "EFFECT"), el2("div", "la-card-detail-text", buffRaw));
         body.append(row);
       }
     });
@@ -1155,8 +1375,8 @@ function renderTracks(root, container) {
     const text = normText(m.textContent);
     if (!text || isEmptyVal(text))
       continue;
-    const box = el("div", "la-flat-panel la-flat-highlight");
-    box.append(el("div", "la-flat-badge", "\uD83E\uDDF5 MAIN TRACK"), el("div", "la-flat-text", text));
+    const box = el2("div", "la-flat-panel la-flat-highlight");
+    box.append(el2("div", "la-flat-badge", "\uD83E\uDDF5 MAIN TRACK"), el2("div", "la-flat-text", text));
     container.append(box);
   }
   for (const tr of tracks) {
@@ -1164,16 +1384,16 @@ function renderTracks(root, container) {
     if (!text || isEmptyVal(text))
       continue;
     const parts = text.split("|").map((s) => s.trim()).filter(Boolean);
-    const box = el("div", "la-flat-panel");
+    const box = el2("div", "la-flat-panel");
     if (parts.length >= 2) {
-      const head = el("div", "la-flat-row-head");
-      head.append(el("span", "la-flat-title", parts[0]));
-      head.append(el("span", "la-card-badge", parts[1]));
+      const head = el2("div", "la-flat-row-head");
+      head.append(el2("span", "la-flat-title", parts[0]));
+      head.append(el2("span", "la-card-badge", parts[1]));
       box.append(head);
       if (parts.length > 2)
-        box.append(el("div", "la-flat-text", parts.slice(2).join(" · ")));
+        box.append(el2("div", "la-flat-text", parts.slice(2).join(" · ")));
     } else {
-      box.append(el("div", "la-flat-text", text));
+      box.append(el2("div", "la-flat-text", text));
     }
     container.append(box);
   }
@@ -1181,8 +1401,8 @@ function renderTracks(root, container) {
     const text = normText(h.textContent);
     if (!text || isEmptyVal(text))
       continue;
-    const box = el("div", "la-flat-panel");
-    box.append(el("div", "la-flat-badge", "\uD83D\uDCDC HISTORY"), el("div", "la-flat-text", text));
+    const box = el2("div", "la-flat-panel");
+    box.append(el2("div", "la-flat-badge", "\uD83D\uDCDC HISTORY"), el2("div", "la-flat-text", text));
     container.append(box);
   }
   if (!container.children.length)
@@ -1204,8 +1424,8 @@ function renderArc(root, container) {
     if (!val || isEmptyVal(val))
       continue;
     anyFound = true;
-    const box = el("div", "la-flat-panel");
-    box.append(el("div", "la-flat-badge", label), el("div", "la-flat-text", val));
+    const box = el2("div", "la-flat-panel");
+    box.append(el2("div", "la-flat-badge", label), el2("div", "la-flat-text", val));
     container.append(box);
   }
   if (!anyFound) {
@@ -1233,11 +1453,11 @@ function renderChekhov(root, container) {
     const texts = bullets.length ? bullets.map((b) => normText(b.textContent)).filter((t) => !isEmptyVal(t)) : [normText(sec.textContent)].filter((t) => !isEmptyVal(t));
     if (!texts.length)
       continue;
-    const group = el("div", "la-flat-group");
-    group.append(el("div", "la-flat-group-title", title));
+    const group = el2("div", "la-flat-group");
+    group.append(el2("div", "la-flat-group-title", title));
     for (const t of texts) {
-      const item = el("div", "la-flat-panel");
-      item.append(el("div", "la-flat-text", t));
+      const item = el2("div", "la-flat-panel");
+      item.append(el2("div", "la-flat-text", t));
       group.append(item);
     }
     container.append(group);
@@ -1262,17 +1482,17 @@ function renderLeads(root, container) {
     const texts = leads.length ? leads.map((l) => normText(l.textContent)).filter((t) => !isEmptyVal(t)) : [normText(sec.textContent)].filter((t) => !isEmptyVal(t));
     if (!texts.length)
       continue;
-    const group = el("div", "la-flat-group");
-    group.append(el("div", "la-flat-group-title", title));
+    const group = el2("div", "la-flat-group");
+    group.append(el2("div", "la-flat-group-title", title));
     for (const t of texts) {
       const parts = t.split("|").map((s) => s.trim()).filter(Boolean);
-      const item = el("div", "la-flat-panel");
+      const item = el2("div", "la-flat-panel");
       if (parts.length >= 3) {
-        const head = el("div", "la-flat-row-head");
-        head.append(el("span", "la-flat-title", parts[0]), el("span", "la-flat-meta", `· ${parts[1]}`));
-        item.append(head, el("div", "la-flat-text", parts.slice(2).join(" | ")));
+        const head = el2("div", "la-flat-row-head");
+        head.append(el2("span", "la-flat-title", parts[0]), el2("span", "la-flat-meta", `· ${parts[1]}`));
+        item.append(head, el2("div", "la-flat-text", parts.slice(2).join(" | ")));
       } else {
-        item.append(el("div", "la-flat-text", t));
+        item.append(el2("div", "la-flat-text", t));
       }
       group.append(item);
     }
@@ -1344,24 +1564,25 @@ function itemGlyph(name, container) {
   return "\uD83D\uDCE6";
 }
 function renderInventory(root, container, selection) {
+  const tracked = renderTrackedInventory(root, container, selection);
   const slots = [
     ["inv", "\uD83C\uDF92", "ITEMS"],
     ["titles", "\uD83C\uDFF7️", "TRAITS"],
     ["status", "♥", "STATUS"]
   ];
-  let matched = false;
+  let matched = tracked;
   for (const [tag, icon, label] of slots) {
     const val = childText(root, tag);
-    if (!val)
+    if (!val || tag === "inv" && (isEmptyVal(val) || tracked && /^none\.?$/i.test(val)))
       continue;
     matched = true;
-    const box = el("div", "la-flat-panel");
-    box.append(el("div", "la-flat-badge", `${icon} ${label}`));
+    const box = el2("div", "la-flat-panel");
+    box.append(el2("div", "la-flat-badge", `${icon} ${tracked && tag === "inv" ? "LEGACY ITEMS" : label}`));
     const entries = splitTopLevel(val);
     const isTrait = tag === "titles";
     if (tag === "inv" || isTrait) {
       if (!entries.length) {
-        box.append(el("div", "la-flat-text", val));
+        box.append(el2("div", "la-flat-text", val));
         container.append(box);
         continue;
       }
@@ -1375,17 +1596,17 @@ function renderInventory(root, container, selection) {
       if (!isTrait)
         items.sort((a, b) => Number(Boolean(a.detail)) - Number(Boolean(b.detail)) || a.main.localeCompare(b.main));
       if (currency.length) {
-        const wallet = el("div", "la-inv-currency-row");
-        wallet.append(el("strong", "la-inv-wallet-label", "Wallet"));
+        const wallet = el2("div", "la-inv-currency-row");
+        wallet.append(el2("strong", "la-inv-wallet-label", "Wallet"));
         for (const entry of currency)
-          wallet.append(el("span", "la-inv-currency", `\uD83D\uDCB0 ${entry}`));
+          wallet.append(el2("span", "la-inv-currency", `\uD83D\uDCB0 ${entry}`));
         box.append(wallet);
       }
       if (items.length) {
-        const grid = el("div", isTrait ? "la-inv-grid la-trait-grid" : "la-inv-grid");
+        const grid = el2("div", isTrait ? "la-inv-grid la-trait-grid" : "la-inv-grid");
         grid.setAttribute("role", "group");
         grid.setAttribute("aria-label", isTrait ? "Trait slots" : "Backpack slots");
-        const inspector = el("div", "la-inv-inspector");
+        const inspector = el2("div", "la-inv-inspector");
         inspector.setAttribute("role", "region");
         inspector.setAttribute("aria-label", isTrait ? "Trait details" : "Item details");
         const keyPrefix = isTrait ? "trait-slot:" : "inventory-slot:";
@@ -1397,37 +1618,37 @@ function renderInventory(root, container, selection) {
           const key = `${keyPrefix}${JSON.stringify([item.main, count])}`;
           const stack = isTrait ? null : item.main.match(/^(.+?)\s+[×x]([1-9]\d*)$/i);
           const name = stack?.[1] ?? item.main;
-          const slot = el("button", "la-inv-item");
+          const slot = el2("button", "la-inv-item");
           slot.type = "button";
           slot.setAttribute("aria-pressed", "false");
           if (stack)
             slot.setAttribute("aria-label", item.main);
-          const glyph = el("span", "la-inv-glyph", isTrait ? /^(?:Buff|Effect|Modifier|Bonus)\s*:/i.test(item.detail) ? "✦" : "\uD83C\uDFF7️" : itemGlyph(name, item.subItems.length > 0));
+          const glyph = el2("span", "la-inv-glyph", isTrait ? /^(?:Buff|Effect|Modifier|Bonus)\s*:/i.test(item.detail) ? "✦" : "\uD83C\uDFF7️" : itemGlyph(name, item.subItems.length > 0));
           glyph.setAttribute("aria-hidden", "true");
-          slot.append(glyph, el("span", "la-inv-item-main", name));
+          slot.append(glyph, el2("span", "la-inv-item-main", name));
           if (stack)
-            slot.append(el("span", "la-inv-quantity", `×${stack[2]}`));
+            slot.append(el2("span", "la-inv-quantity", `×${stack[2]}`));
           const inspect = () => {
             active?.setAttribute("aria-pressed", "false");
             slot.setAttribute("aria-pressed", "true");
             active = slot;
-            inspector.replaceChildren(el("strong", "la-inv-inspector-title", item.main));
+            inspector.replaceChildren(el2("strong", "la-inv-inspector-title", item.main));
             if (item.detail) {
               const effect = isTrait ? item.detail.match(/^(Buff|Effect|Modifier|Bonus)\s*:\s*([\s\S]+)$/i) : null;
               if (effect) {
-                const row = el("div", "la-trait-effect");
-                row.append(el("strong", "la-trait-effect-label", effect[1]), el("span", undefined, effect[2]));
+                const row = el2("div", "la-trait-effect");
+                row.append(el2("strong", "la-trait-effect-label", effect[1]), el2("span", undefined, effect[2]));
                 inspector.append(row);
               } else
-                inspector.append(el("div", "la-inv-item-detail", item.detail));
+                inspector.append(el2("div", "la-inv-item-detail", item.detail));
             }
             if (item.subItems.length) {
-              const list = el("ul", "la-inv-sublist");
+              const list = el2("ul", "la-inv-sublist");
               for (const entry of item.subItems)
-                list.append(el("li", undefined, entry));
+                list.append(el2("li", undefined, entry));
               inspector.append(list);
             } else if (!item.detail)
-              inspector.append(el("div", "la-inv-item-detail", isTrait ? "No effect recorded." : "No additional details recorded."));
+              inspector.append(el2("div", "la-inv-item-detail", isTrait ? "No effect recorded." : "No additional details recorded."));
           };
           slot.addEventListener("click", () => {
             for (const current of selection)
@@ -1441,13 +1662,13 @@ function renderInventory(root, container, selection) {
           grid.append(slot);
         }
         if (!active)
-          inspector.append(el("div", "la-inv-item-detail", isTrait ? "Select a trait to inspect its details." : "Select an item to inspect it."));
+          inspector.append(el2("div", "la-inv-item-detail", isTrait ? "Select a trait to inspect its details." : "Select an item to inspect it."));
         box.append(grid, inspector);
       }
     } else {
-      const chips = el("div", "la-inv-chips");
+      const chips = el2("div", "la-inv-chips");
       for (const entry of entries.length ? entries : [val])
-        chips.append(el("span", "la-inv-chip", entry));
+        chips.append(el2("span", "la-inv-chip", entry));
       box.append(chips);
     }
     container.append(box);
@@ -1469,8 +1690,8 @@ function renderStoryNotes(root, container) {
     if (!val || isEmptyVal(val))
       continue;
     matched = true;
-    const box = el("div", "la-flat-panel");
-    box.append(el("div", "la-flat-badge", label), el("div", "la-flat-text", val));
+    const box = el2("div", "la-flat-panel");
+    box.append(el2("div", "la-flat-badge", label), el2("div", "la-flat-text", val));
     container.append(box);
   }
   return matched;
@@ -1483,8 +1704,8 @@ function renderNotebook(root, container) {
     const text = normText(entry.textContent);
     if (!text)
       continue;
-    const row = el("div", "la-nb-row");
-    row.append(el("span", "la-nb-icon", "✏️"), el("div", "la-flat-text", text));
+    const row = el2("div", "la-nb-row");
+    row.append(el2("span", "la-nb-icon", "✏️"), el2("div", "la-flat-text", text));
     container.append(row);
   }
   return true;
@@ -1497,8 +1718,8 @@ function renderVent(root, container) {
     return true;
   }
   for (const t of texts) {
-    const box = el("div", "la-flat-panel");
-    box.append(el("div", "la-flat-text", t));
+    const box = el2("div", "la-flat-panel");
+    box.append(el2("div", "la-flat-text", t));
     container.append(box);
   }
   return true;
@@ -1511,8 +1732,8 @@ function renderGeneric(root, container, sectionId, sectionColor, collapsible, ex
       renderEmpty(container, sectionId);
       return;
     }
-    const box = el("div", "la-flat-panel");
-    box.append(el("div", "la-flat-text", text));
+    const box = el2("div", "la-flat-panel");
+    box.append(el2("div", "la-flat-text", text));
     container.append(box);
     return;
   }
@@ -1527,7 +1748,7 @@ function renderGeneric(root, container, sectionId, sectionColor, collapsible, ex
       if (!subChildren.length) {
         const t = normText(child.textContent);
         if (t)
-          body.append(el("div", "la-flat-text", t));
+          body.append(el2("div", "la-flat-text", t));
         return;
       }
       for (const sc of subChildren) {
@@ -1536,8 +1757,8 @@ function renderGeneric(root, container, sectionId, sectionColor, collapsible, ex
         const val = normText(sc.textContent);
         if (!val)
           continue;
-        const row = el("div", "la-card-detail");
-        row.append(el("div", "la-card-detail-title", sc.tagName.replace(/_/g, " ").toUpperCase()), el("div", "la-card-detail-text", val));
+        const row = el2("div", "la-card-detail");
+        row.append(el2("div", "la-card-detail-title", sc.tagName.replace(/_/g, " ").toUpperCase()), el2("div", "la-card-detail-text", val));
         body.append(row);
       }
     };
@@ -1552,13 +1773,13 @@ function renderGeneric(root, container, sectionId, sectionColor, collapsible, ex
         onToggle
       }, buildBody));
     } else {
-      const box = el("div", "la-flat-panel");
+      const box = el2("div", "la-flat-panel");
       if (subChildren.length) {
-        box.append(el("div", "la-flat-badge", title.toUpperCase()));
+        box.append(el2("div", "la-flat-badge", title.toUpperCase()));
         buildBody(box);
       } else {
-        box.append(el("div", "la-flat-badge", child.tagName.replace(/_/g, " ").toUpperCase()));
-        box.append(el("div", "la-flat-text", normText(child.textContent)));
+        box.append(el2("div", "la-flat-badge", child.tagName.replace(/_/g, " ").toUpperCase()));
+        box.append(el2("div", "la-flat-text", normText(child.textContent)));
       }
       container.append(box);
     }
@@ -1577,8 +1798,8 @@ function renderStateSection(opts) {
       renderEmpty(container, sectionLabel);
       return;
     }
-    const box = el("div", "la-flat-panel");
-    box.append(el("div", "la-flat-text", fallback));
+    const box = el2("div", "la-flat-panel");
+    box.append(el2("div", "la-flat-text", fallback));
     container.append(box);
     return;
   }
@@ -1827,7 +2048,7 @@ ${HEALTH_STYLES}
 [data-state-tone='people'] { --la-state-accent: #c2afff; }
 [data-state-tone='relationships'] { --la-state-accent: #f3aabe; }
 [data-state-tone='plot'] { --la-state-accent: #ffbf92; }
-[data-state-tone='inventory'] { --la-state-accent: #a9dca0; }
+[data-state-tone='inventory'] { --la-state-accent: var(--la-accent); }
 [data-state-tone='other'] { --la-state-accent: #a9c6fc; }
 .la-section-grid .la-section-pick[data-state-tone] {
   border-inline-start-color: var(--la-state-accent);
@@ -1981,7 +2202,32 @@ ${HEALTH_STYLES}
 .la-color-row { display: flex; align-items: center; gap: 6px; }
 .la-color-swatch { width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.25); flex: none; }
 
-/* ── Inventory structured list & chips ── */
+/* ── Inventory: tracked records, wallet and legacy slots ── */
+.la-pack { display: grid; gap: .8em; min-width: 0; padding: .85em; border: 1px solid var(--la-line); border-radius: 14px; background: var(--la-base); overflow-wrap: anywhere; }
+.la-pack [hidden] { display: none; }
+.la-pack-head { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: .25em .7em; }
+.la-pack-head strong { color: var(--la-ink); font-size: 1.2em; }
+.la-pack-muted { color: var(--la-muted); }
+.la-pack p, .la-pack-label { margin: 0; }
+.la-pack-search { width: 100%; min-width: 0; min-height: 44px; padding: .45em .75em; border: 1px solid var(--la-line); border-radius: 10px; background: var(--la-surface); color: var(--la-ink); font: inherit; font-size: max(16px, 1em); }
+.la-pack-search::placeholder { color: var(--la-muted); }
+.la-pack-search:focus-visible, .la-pack-summary:focus-visible { outline: 2px solid var(--la-accent); outline-offset: 2px; }
+.la-pack-label { margin-block-end: .35em; color: var(--la-accent); font-size: .9em; }
+.la-pack-list { display: grid; gap: .4em; min-width: 0; }
+.la-pack-item { min-width: 0; border: 1px solid var(--la-line); border-radius: 11px; background: var(--la-surface); }
+.la-pack-item[open] { border-color: var(--la-accent); }
+.la-pack-summary { display: flex; flex-wrap: wrap; align-items: center; gap: .45em; min-height: 44px; padding: .45em .55em; border-radius: 10px; cursor: pointer; list-style: none; }
+.la-pack-summary::-webkit-details-marker { display: none; }
+.la-pack-symbol { display: grid; place-items: center; flex: none; width: 1.8em; aspect-ratio: 1; border-radius: 8px; background: var(--la-raised); color: var(--la-accent); }
+.la-pack-identity { flex: 1 1 6em; min-width: 0; }
+.la-pack-identity strong, .la-pack-identity .la-pack-muted { display: block; }
+.la-pack-chevron { color: var(--la-accent); font-size: 1.2em; }
+.la-pack-item[open] > summary > .la-pack-chevron { transform: rotate(90deg); }
+.la-pack-body { display: grid; gap: .4em; padding: .55em; border-top: 1px solid var(--la-line); }
+.la-pack-nested { border-inline-start: 2px solid var(--la-line); padding-inline-start: .4em; }
+.la-pack-nested .la-pack-nested { border-inline-start: 0; padding-inline-start: 0; }
+.la-pack .la-inv-currency-row { display: grid; }
+.la-pack-balances { display: flex; flex-wrap: wrap; gap: .35em; min-width: 0; }
 .la-inv-currency-row { display: flex; flex-wrap: wrap; gap: 0.35em; margin-bottom: 0.3em; }
 .la-inv-currency {
   display: inline-flex; align-items: center; gap: 0.3em;
@@ -1993,24 +2239,24 @@ ${HEALTH_STYLES}
 .la-inv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 8em), 1fr)); gap: 0.55em; }
 .la-inv-item {
   padding: 0.6em; border-radius: 9px; min-width: 0; min-height: 5.4em;
-  background: linear-gradient(150deg, #273029, #181b17); border: 1px solid #4b594d;
-  font: inherit; color: #ece5da; cursor: pointer;
+  background: var(--la-surface); border: 1px solid var(--la-line);
+  font: inherit; color: var(--la-ink); cursor: pointer;
   display: flex; flex-wrap: wrap; align-content: start; align-items: center; justify-content: space-between; gap: 0.25em;
 }
-.la-inv-item:hover { border-color: #a9dca0; }
-.la-inv-item[aria-pressed='true'] { border-color: #c4eeac; background: #30422f; box-shadow: inset 0 0 0 1px #c4eeac; }
-.la-inv-item:focus-visible { outline: 2px solid #f0cf80; outline-offset: 2px; }
+.la-inv-item:hover { border-color: var(--la-accent); }
+.la-inv-item[aria-pressed='true'] { border-color: var(--la-accent); background: var(--la-raised); box-shadow: inset 0 0 0 1px var(--la-accent); }
+.la-inv-item:focus-visible { outline: 2px solid var(--la-accent); outline-offset: 2px; }
 .la-trait-grid .la-inv-item { background: linear-gradient(150deg, #362945, #201a29); border-color: #635173; }
 .la-trait-grid .la-inv-item[aria-pressed='true'] { background: #49365e; border-color: #d6b7ff; box-shadow: inset 0 0 0 1px #d6b7ff; }
 .la-trait-grid + .la-inv-inspector { border-inline-start-color: #d6b7ff; }
 .la-trait-effect { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.35em 0.6em; padding-top: 0.25em; color: #efe3fa; overflow-wrap: anywhere; }
 .la-trait-effect-label { color: #d6b7ff; border: 1px solid #635173; background: #362945; border-radius: 999px; padding-inline: 0.6em; }
 .la-inv-glyph { font-size: 1.5em; line-height: 1.15; }
-.la-inv-quantity { font-variant-numeric: tabular-nums; color: #dbedbb; }
+.la-inv-quantity { font-variant-numeric: tabular-nums; color: var(--la-accent); }
 .la-inv-item-main { flex-basis: 100%; font-weight: 600; text-align: start; overflow-wrap: anywhere; }
-.la-inv-inspector { margin-top: 0.45em; padding: 0.7em; border: 1px solid #4b594d; border-inline-start: 3px solid #a9dca0; border-radius: 8px; background: #191f19; }
-.la-inv-inspector-title { display: block; color: #d9ebbd; overflow-wrap: anywhere; }
-.la-inv-item-detail { font-size: 1em; color: #b6ada0; padding-left: 0.6em; border-left: 2px solid #3a3128; overflow-wrap: anywhere; line-height: 1.4; }
+.la-inv-inspector { margin-top: 0.45em; padding: 0.7em; border: 1px solid var(--la-line); border-inline-start: 3px solid var(--la-accent); border-radius: 8px; background: var(--la-base); }
+.la-inv-inspector-title { display: block; color: var(--la-ink); overflow-wrap: anywhere; }
+.la-inv-item-detail { font-size: 1em; color: var(--la-muted); padding-inline-start: 0.6em; border-inline-start: 2px solid var(--la-line); overflow-wrap: anywhere; line-height: 1.4; }
 .la-inv-sublist { margin: 0.15em 0 0; padding-left: 1.1em; display: flex; flex-direction: column; gap: 0.12em; font-size: 1em; color: var(--la-soft); }
 .la-inv-chips { display: flex; flex-wrap: wrap; gap: 0.35em; }
 .la-inv-chip {
@@ -2281,7 +2527,7 @@ function revealedLedger(raw) {
     return null;
   }
 }
-function el2(tag, className, text) {
+function el3(tag, className, text) {
   const node = document.createElement(tag);
   if (className)
     node.className = className;
@@ -2425,166 +2671,166 @@ function setup(ctx) {
     cameraScaleKey: "",
     destroyed: false
   };
-  const root = el2("div", "la-root");
-  const header = el2("div", "la-header");
-  const titleGroup = el2("div", "la-title-group");
-  const locationEl = el2("div", "la-location", "LumiAtlas");
-  const subtitleEl = el2("div", "la-subtitle", "Loading…");
+  const root = el3("div", "la-root");
+  const header = el3("div", "la-header");
+  const titleGroup = el3("div", "la-title-group");
+  const locationEl = el3("div", "la-location", "LumiAtlas");
+  const subtitleEl = el3("div", "la-subtitle", "Loading…");
   titleGroup.append(locationEl, subtitleEl);
-  const actions = el2("div", "la-actions");
-  const analyzeBtn = el2("button", "la-btn la-btn-primary", "Analyze");
-  const rebuildBtn = el2("button", "la-btn", "Rebuild");
-  const cancelBtn = el2("button", "la-btn la-btn-danger", "Cancel");
+  const actions = el3("div", "la-actions");
+  const analyzeBtn = el3("button", "la-btn la-btn-primary", "Analyze");
+  const rebuildBtn = el3("button", "la-btn", "Rebuild");
+  const cancelBtn = el3("button", "la-btn la-btn-danger", "Cancel");
   cancelBtn.hidden = true;
-  const settingsBtn = el2("button", "la-btn", "Settings");
+  const settingsBtn = el3("button", "la-btn", "Settings");
   settingsBtn.type = "button";
   actions.append(analyzeBtn, rebuildBtn, cancelBtn);
   if (!messageMount)
     actions.append(settingsBtn);
   header.append(titleGroup, actions);
-  const settingsBox = el2("div", "la-settings");
+  const settingsBox = el3("div", "la-settings");
   settingsBox.hidden = true;
-  const connField = el2("label", "la-field", "Background Model · Updates");
-  const connSelect = el2("select", "la-select");
+  const connField = el3("label", "la-field", "Background Model · Updates");
+  const connSelect = el3("select", "la-select");
   connField.append(connSelect);
-  const rebuildConnField = el2("label", "la-field", "Background Model · Rebuild & first build");
-  const rebuildConnSelect = el2("select", "la-select");
+  const rebuildConnField = el3("label", "la-field", "Background Model · Rebuild & first build");
+  const rebuildConnSelect = el3("select", "la-select");
   rebuildConnField.append(rebuildConnSelect);
-  const toggles = el2("div", "la-toggles");
-  const enabledLabel = el2("label", "la-check");
-  const enabledInput = el2("input");
+  const toggles = el3("div", "la-toggles");
+  const enabledLabel = el3("label", "la-check");
+  const enabledInput = el3("input");
   enabledInput.type = "checkbox";
   enabledLabel.append(enabledInput, document.createTextNode("Enable"));
-  const autoLabel = el2("label", "la-check");
-  const autoInput = el2("input");
+  const autoLabel = el3("label", "la-check");
+  const autoInput = el3("input");
   autoInput.type = "checkbox";
   autoLabel.append(autoInput, document.createTextNode("Auto-update"));
-  const reasoningLabel = el2("label", "la-check");
-  const reasoningInput = el2("input");
+  const reasoningLabel = el3("label", "la-check");
+  const reasoningInput = el3("input");
   reasoningInput.type = "checkbox";
   reasoningLabel.append(reasoningInput, document.createTextNode("Thinking"));
-  const refreshBtn = el2("button", "la-btn", "Reload");
+  const refreshBtn = el3("button", "la-btn", "Reload");
   toggles.append(enabledLabel, autoLabel, reasoningLabel, refreshBtn);
-  const editForm = el2("form", "la-edit-form");
-  const editLabel = el2("label", "la-field", "Ask Atlas to make a change");
-  const editInput = el2("textarea");
+  const editForm = el3("form", "la-edit-form");
+  const editLabel = el3("label", "la-field", "Ask Atlas to make a change");
+  const editInput = el3("textarea");
   editInput.rows = 3;
   editInput.maxLength = 4000;
   editInput.placeholder = "Correct my position to the east door.";
   editLabel.append(editInput);
-  const editBtn = el2("button", "la-btn la-btn-primary", "Apply Atlas edit");
+  const editBtn = el3("button", "la-btn la-btn-primary", "Apply Atlas edit");
   editBtn.type = "submit";
-  const editHelp = el2("div", "la-subtitle", "Edits this chat’s saved Atlas using the background model. Does not send a chat message.");
+  const editHelp = el3("div", "la-subtitle", "Edits this chat’s saved Atlas using the background model. Does not send a chat message.");
   editForm.append(editLabel, editHelp, editBtn);
   settingsBox.append(connField, rebuildConnField, toggles, editForm);
-  const errorBanner = el2("div", "la-banner la-banner-error");
+  const errorBanner = el3("div", "la-banner la-banner-error");
   errorBanner.hidden = true;
-  const staleBanner = el2("div", "la-banner la-banner-stale");
+  const staleBanner = el3("div", "la-banner la-banner-stale");
   staleBanner.hidden = true;
-  const thinkingBox = el2("div", "la-thinking");
+  const thinkingBox = el3("div", "la-thinking");
   thinkingBox.hidden = true;
-  const thinkingHead = el2("div", "la-thinking-head");
-  const thinkingTitle = el2("div", "la-thinking-title");
-  const thinkingDot = el2("span", "la-thinking-dot la-pulse");
-  const thinkingLabel = el2("span", undefined, "Model thinking…");
+  const thinkingHead = el3("div", "la-thinking-head");
+  const thinkingTitle = el3("div", "la-thinking-title");
+  const thinkingDot = el3("span", "la-thinking-dot la-pulse");
+  const thinkingLabel = el3("span", undefined, "Model thinking…");
   thinkingTitle.append(thinkingDot, thinkingLabel);
-  const thinkingMeta = el2("span", "la-thinking-meta", "");
+  const thinkingMeta = el3("span", "la-thinking-meta", "");
   thinkingHead.append(thinkingTitle, thinkingMeta);
-  const thinkingBody = el2("pre", "la-thinking-body", "");
+  const thinkingBody = el3("pre", "la-thinking-body", "");
   thinkingBox.append(thinkingHead, thinkingBody);
-  const browser = el2("div", "la-browser");
-  const mapSection = el2("div", "la-section la-map-section");
-  const mapHead = el2("div", "la-section-head");
-  const mapTitle = el2("div", "la-section-title");
-  mapTitle.append(el2("span", "la-section-icon", "\uD83D\uDDFA"), el2("span", undefined, "Map"));
+  const browser = el3("div", "la-browser");
+  const mapSection = el3("div", "la-section la-map-section");
+  const mapHead = el3("div", "la-section-head");
+  const mapTitle = el3("div", "la-section-title");
+  mapTitle.append(el3("span", "la-section-icon", "\uD83D\uDDFA"), el3("span", undefined, "Map"));
   mapHead.append(mapTitle);
-  const mapControls = el2("div", "la-map-controls");
-  const scaleField = el2("label", "la-field", "Scale");
-  const scaleSelect = el2("select", "la-select");
+  const mapControls = el3("div", "la-map-controls");
+  const scaleField = el3("label", "la-field", "Scale");
+  const scaleSelect = el3("select", "la-select");
   scaleSelect.setAttribute("aria-label", "Map scale");
   for (const [value, label] of [["local", "Local"], ["region", "Region"], ["world", "World"]]) {
-    const opt = el2("option", undefined, label);
+    const opt = el3("option", undefined, label);
     opt.value = value;
     scaleSelect.append(opt);
   }
   scaleField.append(scaleSelect);
-  const zoneField = el2("label", "la-field", "Zone");
-  const zoneSelect = el2("select", "la-select");
+  const zoneField = el3("label", "la-field", "Zone");
+  const zoneSelect = el3("select", "la-select");
   zoneSelect.setAttribute("aria-label", "Zone map");
   zoneField.append(zoneSelect);
   mapControls.append(scaleField, zoneField);
-  const canvasWrap = el2("div", "la-canvas-wrap");
+  const canvasWrap = el3("div", "la-canvas-wrap");
   const svg = svgEl("svg", { class: "la-svg", viewBox: "-50 -50 100 100", preserveAspectRatio: "xMidYMid meet" });
-  const hudBadge = el2("div", "la-hud-badge", "Local");
-  const hudCorner = el2("div", "la-hud-corner");
-  const zoomInBtn = el2("button", "la-btn la-btn-icon", "+");
+  const hudBadge = el3("div", "la-hud-badge", "Local");
+  const hudCorner = el3("div", "la-hud-corner");
+  const zoomInBtn = el3("button", "la-btn la-btn-icon", "+");
   zoomInBtn.title = "Zoom in";
-  const zoomOutBtn = el2("button", "la-btn la-btn-icon", "−");
+  const zoomOutBtn = el3("button", "la-btn la-btn-icon", "−");
   zoomOutBtn.title = "Zoom out";
-  const fitBtn = el2("button", "la-btn la-btn-icon", "Fit");
+  const fitBtn = el3("button", "la-btn la-btn-icon", "Fit");
   fitBtn.title = "Fit map";
   hudCorner.append(zoomOutBtn, zoomInBtn, fitBtn);
-  const floorBar = el2("div", "la-hud-floors");
+  const floorBar = el3("div", "la-hud-floors");
   floorBar.setAttribute("aria-label", "Map floors");
-  const emptyOverlay = el2("div", "la-empty-overlay");
-  const mapHud = el2("div", "la-map-hud");
+  const emptyOverlay = el3("div", "la-empty-overlay");
+  const mapHud = el3("div", "la-map-hud");
   mapHud.append(floorBar, hudCorner);
   canvasWrap.append(svg, hudBadge, mapHud, emptyOverlay);
-  const mapToolbar = el2("div", "la-map-toolbar");
-  const pinsToggle = el2("button", "la-btn la-btn-active", "Pins");
-  const roadsToggle = el2("button", "la-btn la-btn-active", "Roads");
-  const labelsToggle = el2("button", "la-btn la-btn-active", "Labels");
+  const mapToolbar = el3("div", "la-map-toolbar");
+  const pinsToggle = el3("button", "la-btn la-btn-active", "Pins");
+  const roadsToggle = el3("button", "la-btn la-btn-active", "Roads");
+  const labelsToggle = el3("button", "la-btn la-btn-active", "Labels");
   mapToolbar.append(pinsToggle, roadsToggle, labelsToggle);
-  const inspector = el2("div", "la-inspector");
-  const mapBody = el2("div", "la-section-body");
+  const inspector = el3("div", "la-inspector");
+  const mapBody = el3("div", "la-section-body");
   mapBody.append(mapControls, canvasWrap, mapToolbar, inspector);
   mapSection.append(mapHead, mapBody);
-  const statesSection = el2("div", "la-section la-states-section");
-  const statesHead = el2("div", "la-section-head");
-  const statesTitle = el2("div", "la-section-title");
-  statesTitle.append(el2("span", "la-section-icon", "\uD83D\uDCCA"), el2("span", undefined, "Internal States"));
+  const statesSection = el3("div", "la-section la-states-section");
+  const statesHead = el3("div", "la-section-head");
+  const statesTitle = el3("div", "la-section-title");
+  statesTitle.append(el3("span", "la-section-icon", "\uD83D\uDCCA"), el3("span", undefined, "Internal States"));
   statesHead.append(statesTitle);
-  const statusBar = el2("div", "la-status-bar");
-  const stateLayout = el2("div", "la-state-layout");
-  const sidebar = el2("div", "la-sidebar");
-  const stateContent = el2("div", "la-state-content");
+  const statusBar = el3("div", "la-status-bar");
+  const stateLayout = el3("div", "la-state-layout");
+  const sidebar = el3("div", "la-sidebar");
+  const stateContent = el3("div", "la-state-content");
   for (const category of CATEGORIES) {
     const sections = STATE_SECTIONS.filter((s) => s.category === category);
     if (!sections.length)
       continue;
-    sidebar.append(el2("div", "la-sidebar-category", category));
+    sidebar.append(el3("div", "la-sidebar-category", category));
     for (const section of sections) {
-      const item = el2("div", "la-sidebar-item");
+      const item = el3("div", "la-sidebar-item");
       item.setAttribute("data-section", section.id);
-      const icon = el2("span", "la-sidebar-icon", section.icon);
+      const icon = el3("span", "la-sidebar-icon", section.icon);
       icon.style.color = section.color;
-      item.append(icon, el2("span", undefined, section.label));
+      item.append(icon, el3("span", undefined, section.label));
       sidebar.append(item);
     }
   }
   if (!messageMount)
     stateLayout.append(sidebar);
   stateLayout.append(stateContent);
-  const statesBody = el2("div", "la-section-body");
+  const statesBody = el3("div", "la-section-body");
   statesBody.append(statusBar, stateLayout);
   statesSection.append(statesHead, statesBody);
-  const ledgerSection = el2("div", "la-section");
-  const ledgerHead = el2("div", "la-section-head");
-  const ledgerTitle = el2("div", "la-section-title");
-  ledgerTitle.append(el2("span", "la-section-icon", "\uD83D\uDCD2"), el2("span", undefined, "Ledger"));
+  const ledgerSection = el3("div", "la-section");
+  const ledgerHead = el3("div", "la-section-head");
+  const ledgerTitle = el3("div", "la-section-title");
+  ledgerTitle.append(el3("span", "la-section-icon", "\uD83D\uDCD2"), el3("span", undefined, "Ledger"));
   ledgerHead.append(ledgerTitle);
-  const ledgerBody = el2("div", "la-section-body la-ledger-body");
+  const ledgerBody = el3("div", "la-section-body la-ledger-body");
   ledgerSection.append(ledgerHead, ledgerBody);
-  const healthSection = el2("section", "la-section la-health");
-  healthSection.append(el2("div", "la-section-head", "♥ Health & Conditions"));
-  const healthBody = el2("div", "la-health-body");
+  const healthSection = el3("section", "la-section la-health");
+  healthSection.append(el3("div", "la-section-head", "♥ Health & Conditions"));
+  const healthBody = el3("div", "la-health-body");
   healthSection.append(healthBody);
   browser.append(mapSection, statesSection, ledgerSection);
   if (messageMount)
     browser.append(healthSection);
-  const content = messageMount ? el2("div", "la-inline-content") : root;
-  const viewControls = el2("div", "la-view-controls");
-  const navigation = el2("nav", "la-section-grid");
+  const content = messageMount ? el3("div", "la-inline-content") : root;
+  const viewControls = el3("div", "la-view-controls");
+  const navigation = el3("nav", "la-section-grid");
   navigation.setAttribute("aria-label", "Atlas sections");
   const views = { map: mapSection, states: statesSection, ledger: ledgerSection, health: healthSection };
   let quickMode = false;
@@ -2599,21 +2845,21 @@ function setup(ctx) {
     ];
     for (const choice of choices) {
       const { id, label, icon } = choice;
-      const button = el2("button", "la-btn la-section-pick");
+      const button = el3("button", "la-btn la-section-pick");
       button.type = "button";
       button.dataset.view = id;
       if ("category" in choice)
         button.dataset.stateTone = stateTone(choice);
-      const glyph = el2("span", "la-section-glyph", icon);
+      const glyph = el3("span", "la-section-glyph", icon);
       glyph.setAttribute("aria-hidden", "true");
-      button.append(glyph, el2("span", undefined, label));
+      button.append(glyph, el3("span", undefined, label));
       navigation.append(button);
       viewButtons.set(id, button);
     }
     viewControls.append(navigation, mapControls);
     root.append(viewControls, content);
   }
-  const settingsMenu = el2("section", "la-settings-menu");
+  const settingsMenu = el3("section", "la-settings-menu");
   if (messageMount) {
     settingsMenu.setAttribute("aria-label", "LumiAtlas settings");
     settingsBtn.setAttribute("aria-label", "Atlas settings");
@@ -2626,29 +2872,29 @@ function setup(ctx) {
   }
   content.append(errorBanner, staleBanner, thinkingBox, browser);
   let inline;
-  const quick = el2("section", "la-quick");
+  const quick = el3("section", "la-quick");
   quick.setAttribute("aria-label", "Atlas quick status");
-  const hudHead = el2("div", "la-hud-header");
-  const hudCrest = el2("span", "la-hud-crest", "✧");
+  const hudHead = el3("div", "la-hud-header");
+  const hudCrest = el3("span", "la-hud-crest", "✧");
   hudCrest.setAttribute("aria-hidden", "true");
-  const hudIdentity = el2("div", "la-hud-identity");
-  const hudName = el2("strong", undefined, "Character Status");
-  const hudSync = el2("span", "la-hud-sync");
+  const hudIdentity = el3("div", "la-hud-identity");
+  const hudName = el3("strong", undefined, "Character Status");
+  const hudSync = el3("span", "la-hud-sync");
   hudIdentity.append(hudName, hudSync);
-  hudHead.append(hudCrest, hudIdentity, el2("span", "la-hud-brand", "LumiAtlas"));
-  const hudPanels = el2("div", "la-hud-panels");
-  const hudHealth = el2("div", "la-hud-panel");
-  const hudCondition = el2("strong", "la-hud-condition");
-  const hudResources = el2("div", "la-hud-resources");
-  const hudConditionRow = el2("div", "la-hud-condition-row");
-  hudConditionRow.append(el2("span", "la-hud-label", "Condition"), hudCondition);
+  hudHead.append(hudCrest, hudIdentity, el3("span", "la-hud-brand", "LumiAtlas"));
+  const hudPanels = el3("div", "la-hud-panels");
+  const hudHealth = el3("div", "la-hud-panel");
+  const hudCondition = el3("strong", "la-hud-condition");
+  const hudResources = el3("div", "la-hud-resources");
+  const hudConditionRow = el3("div", "la-hud-condition-row");
+  hudConditionRow.append(el3("span", "la-hud-label", "Condition"), hudCondition);
   hudHealth.append(hudConditionRow, hudResources);
-  const hudLocation = el2("section", "la-hud-panel");
+  const hudLocation = el3("section", "la-hud-panel");
   hudLocation.setAttribute("aria-label", "World status");
-  const hudWorld = el2("dl", "la-hud-world-fields");
-  const hudScene = el2("details", "la-hud-scene");
-  const hudSceneFields = el2("dl", "la-hud-world-fields");
-  hudScene.append(el2("summary", undefined, "Scene details"), hudSceneFields);
+  const hudWorld = el3("dl", "la-hud-world-fields");
+  const hudScene = el3("details", "la-hud-scene");
+  const hudSceneFields = el3("dl", "la-hud-world-fields");
+  hudScene.append(el3("summary", undefined, "Scene details"), hudSceneFields);
   hudScene.hidden = true;
   const worldFields = [
     ["loc", "Location"],
@@ -2664,19 +2910,19 @@ function setup(ctx) {
     ["obstacles", "Obstacles"]
   ];
   const hudWorldValues = worldFields.map(([tag, label]) => {
-    const row = el2("div");
+    const row = el3("div");
     row.dataset.world = tag;
-    const value = el2("dd");
-    row.append(el2("dt", "la-hud-label", label), value);
+    const value = el3("dd");
+    row.append(el3("dt", "la-hud-label", label), value);
     const scene = ["room", "pacing", "audio", "entries", "obstacles"].includes(tag);
     const grid = scene ? hudSceneFields : hudWorld;
     grid.append(row);
     return { tag, row, value, scene };
   });
-  const hudMap = el2("button", "la-hud-minimap");
+  const hudMap = el3("button", "la-hud-minimap");
   hudMap.type = "button";
   hudMap.setAttribute("aria-label", "Open local map");
-  hudLocation.append(el2("strong", undefined, "World Status"), hudWorld, hudScene);
+  hudLocation.append(el3("strong", undefined, "World Status"), hudWorld, hudScene);
   hudHead.append(hudMap);
   hudPanels.append(hudHealth, hudLocation);
   let hudMapLayer;
@@ -2706,18 +2952,18 @@ function setup(ctx) {
     }
     hudMap.append(preview);
   }
-  const quickRecap = el2("div", "la-quick-line la-quick-recap");
+  const quickRecap = el3("div", "la-quick-line la-quick-recap");
   quickRecap.setAttribute("role", "status");
-  const hudLog = el2("div", "la-hud-panel");
-  hudLog.append(el2("span", "la-hud-label", "Last turn"), quickRecap);
-  const quickActions = el2("div", "la-quick-actions");
+  const hudLog = el3("div", "la-hud-panel");
+  hudLog.append(el3("span", "la-hud-label", "Last turn"), quickRecap);
+  const quickActions = el3("div", "la-quick-actions");
   const quickButtons = new Map;
   for (const [id, label] of [["map", "◇ Map"], ["inv", "▣ Inventory"], ["health", "♥ Health"], ["ledger", "▤ Ledger"], ["full", "✦ Full Atlas"]]) {
-    const button = el2("button", "la-btn");
+    const button = el3("button", "la-btn");
     const [icon, ...words] = label.split(" ");
-    const glyph = el2("span", "la-hud-action-icon", icon);
+    const glyph = el3("span", "la-hud-action-icon", icon);
     glyph.setAttribute("aria-hidden", "true");
-    button.append(glyph, el2("span", undefined, words.join(" ")));
+    button.append(glyph, el3("span", undefined, words.join(" ")));
     button.type = "button";
     button.dataset.quick = id;
     if (id !== "ledger")
@@ -2727,7 +2973,7 @@ function setup(ctx) {
   hudMap.hidden = true;
   quick.append(hudHead, hudPanels, hudLog, quickActions);
   if (messageMount) {
-    inline = el2("section", "la-inline");
+    inline = el3("section", "la-inline");
     inline.setAttribute("aria-label", "Atlas details");
     inline.hidden = true;
     inline.append(root);
@@ -2836,13 +3082,13 @@ function setup(ctx) {
     if (!state.activeChatId) {
       hudBadge.textContent = "No Chat";
       emptyOverlay.hidden = false;
-      emptyOverlay.replaceChildren(el2("strong", undefined, "Open a roleplay chat"), el2("span", undefined, "LumiAtlas tracks states per chat."));
+      emptyOverlay.replaceChildren(el3("strong", undefined, "Open a roleplay chat"), el3("span", undefined, "LumiAtlas tracks states per chat."));
       return;
     }
     hudBadge.textContent = layer && layer.tiles.length > 0 ? `${layer.name}${state.scale === "local" ? ` · F${state.floor}` : ""} (${tiles.length})` : state.scale.toUpperCase();
     if (!layer || tiles.length === 0) {
       emptyOverlay.hidden = false;
-      emptyOverlay.replaceChildren(el2("strong", undefined, `No ${state.scale} tiles yet`), el2("span", undefined, state.config.rebuildConnectionId ?? state.config.connectionId ? "Click Analyze to generate." : "Pick a model in Settings, then Analyze."));
+      emptyOverlay.replaceChildren(el3("strong", undefined, `No ${state.scale} tiles yet`), el3("span", undefined, state.config.rebuildConnectionId ?? state.config.connectionId ? "Click Analyze to generate." : "Pick a model in Settings, then Analyze."));
       return;
     }
     emptyOverlay.hidden = true;
@@ -3004,38 +3250,38 @@ ${tile.summary}` : ""}`;
     inspector.replaceChildren();
     const layer = currentLayer();
     if (!layer || !layer.tiles.length) {
-      inspector.append(el2("div", "la-subtitle", "Select a tile to inspect."));
+      inspector.append(el3("div", "la-subtitle", "Select a tile to inspect."));
       return;
     }
     const visible = getVisibleTiles(layer, state.floor);
     const tile = visible.find((t) => t.id === state.selectedTileId) ?? visible.find((t) => t.id === layer.currentTileId) ?? visible[0];
     if (!tile)
       return;
-    const head = el2("div", "la-insp-head");
-    head.append(el2("div", "la-insp-title", tile.name));
-    const pills = el2("div", "la-pill-row");
+    const head = el3("div", "la-insp-head");
+    head.append(el3("div", "la-insp-title", tile.name));
+    const pills = el3("div", "la-pill-row");
     const statusClass = tile.status === "current" || layer.currentTileId === tile.id ? "la-pill la-pill-current" : tile.status === "locked" || tile.status === "unexplored" ? "la-pill la-pill-locked" : "la-pill";
-    pills.append(el2("span", statusClass, layer.currentTileId === tile.id ? "here" : tile.status));
-    pills.append(el2("span", "la-pill", tile.kind));
+    pills.append(el3("span", statusClass, layer.currentTileId === tile.id ? "here" : tile.status));
+    pills.append(el3("span", "la-pill", tile.kind));
     if (tile.sizeLabel)
-      pills.append(el2("span", "la-pill", tile.sizeLabel));
+      pills.append(el3("span", "la-pill", tile.sizeLabel));
     head.append(pills);
     inspector.append(head);
     if (tile.summary)
-      inspector.append(el2("p", "la-insp-summary", tile.summary));
+      inspector.append(el3("p", "la-insp-summary", tile.summary));
     if (tile.features.length > 0 && tile.status !== "locked" && tile.status !== "unexplored") {
-      inspector.append(el2("div", "la-insp-section-label", "Features & Hooks"));
-      const ul = el2("ul", "la-feature-list");
+      inspector.append(el3("div", "la-insp-section-label", "Features & Hooks"));
+      const ul = el3("ul", "la-feature-list");
       for (const feat of tile.features)
-        ul.append(el2("li", undefined, feat));
+        ul.append(el3("li", undefined, feat));
       inspector.append(ul);
     }
     if (tile.pins.length > 0) {
-      inspector.append(el2("div", "la-insp-section-label", "Characters Here"));
-      const row = el2("div", "la-chip-row");
+      inspector.append(el3("div", "la-insp-section-label", "Characters Here"));
+      const row = el3("div", "la-chip-row");
       for (const pin of tile.pins) {
-        const chip = el2("span", "la-pin-chip");
-        const dot = el2("span", "la-pin-dot");
+        const chip = el3("span", "la-pin-chip");
+        const dot = el3("span", "la-pin-dot");
         dot.style.background = defaultPinColor(pin);
         chip.append(dot, document.createTextNode(pin.note ? `${pin.name} (${pin.note})` : pin.name));
         row.append(chip);
@@ -3051,10 +3297,10 @@ ${tile.summary}` : ""}`;
     }
     const neighbors = Array.from(neighborIds).map((id) => layer.tiles.find((t) => t.id === id)).filter((t) => !!t);
     if (neighbors.length > 0) {
-      inspector.append(el2("div", "la-insp-section-label", "Connected Routes"));
-      const row = el2("div", "la-chip-row");
+      inspector.append(el3("div", "la-insp-section-label", "Connected Routes"));
+      const row = el3("div", "la-chip-row");
       for (const n of neighbors) {
-        const btn = el2("button", "la-neighbor-btn", n.floor !== tile.floor ? `${n.name} (F${n.floor})` : n.name);
+        const btn = el3("button", "la-neighbor-btn", n.floor !== tile.floor ? `${n.name} (F${n.floor})` : n.name);
         btn.type = "button";
         btn.addEventListener("click", () => {
           state.floor = n.floor;
@@ -3067,7 +3313,7 @@ ${tile.summary}` : ""}`;
       inspector.append(row);
     }
     if (state.atlas?.notes && state.atlas.notes.length > 0) {
-      inspector.append(el2("div", "la-notes", state.atlas.notes.join(" · ")));
+      inspector.append(el3("div", "la-notes", state.atlas.notes.join(" · ")));
     }
   }
   function renderStatusBar() {
@@ -3084,40 +3330,43 @@ ${tile.summary}` : ""}`;
     const loc = extract("loc");
     const weather = extract("weather");
     if (time)
-      statusBar.append(el2("span", "la-status-badge", `\uD83D\uDD50 ${time}`));
+      statusBar.append(el3("span", "la-status-badge", `\uD83D\uDD50 ${time}`));
     if (date)
-      statusBar.append(el2("span", "la-status-badge", `\uD83D\uDCC5 ${date}`));
+      statusBar.append(el3("span", "la-status-badge", `\uD83D\uDCC5 ${date}`));
     if (loc)
-      statusBar.append(el2("span", "la-status-badge", `\uD83D\uDCCD ${loc}`));
+      statusBar.append(el3("span", "la-status-badge", `\uD83D\uDCCD ${loc}`));
     if (weather)
-      statusBar.append(el2("span", "la-status-badge", weather));
+      statusBar.append(el3("span", "la-status-badge", weather));
   }
   function renderStateContent() {
     const section = STATE_SECTIONS.find((s) => s.id === state.stateSection);
     if (section)
       statesSection.dataset.stateTone = stateTone(section);
+    const tree = stateContent.getRootNode();
+    const priorSearch = section?.id === "inv" ? stateContent.querySelector(".la-pack-search") : null;
+    const caret = priorSearch && tree.activeElement === priorSearch ? [priorSearch.selectionStart, priorSearch.selectionEnd] : null;
     stateContent.replaceChildren();
     if (!state.activeChatId) {
-      stateContent.append(el2("p", "la-subtitle", "Open a chat to view states."));
+      stateContent.append(el3("p", "la-subtitle", "Open a chat to view states."));
       return;
     }
     if (state.internalLoading) {
-      stateContent.append(el2("p", "la-subtitle", "Loading states…"));
+      stateContent.append(el3("p", "la-subtitle", "Loading states…"));
       return;
     }
     if (state.internalInvalid || state.error && !state.internalState) {
-      stateContent.append(el2("p", "la-subtitle", "Unable to load states."));
+      stateContent.append(el3("p", "la-subtitle", "Unable to load states."));
       return;
     }
     if (!state.internalState) {
-      stateContent.append(el2("p", "la-subtitle", "No states available for this chat."));
+      stateContent.append(el3("p", "la-subtitle", "No states available for this chat."));
       return;
     }
     if (!section)
       return;
     const raw = state.internalState.sections[section.id] ?? "";
     if (!raw.trim()) {
-      stateContent.append(el2("p", "la-subtitle", `No ${section.label.toLowerCase()} data available.`));
+      stateContent.append(el3("p", "la-subtitle", `No ${section.label.toLowerCase()} data available.`));
       return;
     }
     renderStateSection({
@@ -3130,6 +3379,12 @@ ${tile.summary}` : ""}`;
       expandedCards: state.expandedCards,
       onToggle: renderStateContent
     });
+    if (caret) {
+      const input = stateContent.querySelector(".la-pack-search");
+      input?.focus({ preventScroll: true });
+      if (caret[0] !== null && caret[1] !== null)
+        input?.setSelectionRange(caret[0], caret[1]);
+    }
   }
   function renderSidebar() {
     const items = sidebar.querySelectorAll(".la-sidebar-item");
@@ -3141,18 +3396,18 @@ ${tile.summary}` : ""}`;
   function renderLedger() {
     ledgerBody.replaceChildren();
     if (!state.activeChatId) {
-      ledgerBody.append(el2("div", "la-ledger-empty", "Open a chat to view the ledger."));
+      ledgerBody.append(el3("div", "la-ledger-empty", "Open a chat to view the ledger."));
       return;
     }
     if (state.internalLoading) {
-      ledgerBody.append(el2("div", "la-ledger-empty", "Loading…"));
+      ledgerBody.append(el3("div", "la-ledger-empty", "Loading…"));
       return;
     }
     const content = state.internalState ? revealedLedger(state.internalState.ledger) : null;
     if (content) {
-      ledgerBody.append(el2("div", "la-ledger-content", content));
+      ledgerBody.append(el3("div", "la-ledger-content", content));
     } else {
-      ledgerBody.append(el2("div", "la-ledger-empty", "No revealed Ledger available."));
+      ledgerBody.append(el3("div", "la-ledger-empty", "No revealed Ledger available."));
     }
   }
   function readSavedFields(sectionName) {
@@ -3224,8 +3479,8 @@ ${tile.summary}` : ""}`;
       const health = readHealth(condition);
       hudResources.replaceChildren();
       for (const reading of health.vitals.filter((r) => r.label === "Health" || r.label === "Mana" || r.label === "Stamina")) {
-        const row = el2("div", "la-hud-resource");
-        row.append(el2("span", undefined, `${reading.label} ${reading.display}`), healthMeter(row.ownerDocument, reading));
+        const row = el3("div", "la-hud-resource");
+        row.append(el3("span", undefined, `${reading.label} ${reading.display}`), healthMeter(row.ownerDocument, reading));
         hudResources.append(row);
       }
       hudResources.hidden = !hudResources.childElementCount;
@@ -3233,9 +3488,9 @@ ${tile.summary}` : ""}`;
       const changes = state.atlas?.lastTurnChanges;
       const notice = state.atlas?.stale ? "Atlas needs reconciliation" : state.error ? "Atlas update failed" : state.busy ? "Checking the latest reply…" : null;
       if (!notice && changes?.length) {
-        const log = el2("ul", "la-hud-turn-log");
+        const log = el3("ul", "la-hud-turn-log");
         for (const change of changes)
-          log.append(el2("li", undefined, change));
+          log.append(el3("li", undefined, change));
         quickRecap.replaceChildren(log);
       } else
         quickRecap.textContent = notice ?? (changes ? "No tracked changes" : "No turn recap yet");
@@ -3267,16 +3522,16 @@ ${tile.summary}` : ""}`;
       [rebuildConnSelect, state.config.rebuildConnectionId, "Same as Updates"]
     ]) {
       select.replaceChildren();
-      const blank = el2("option", undefined, placeholder);
+      const blank = el3("option", undefined, placeholder);
       blank.value = "";
       select.append(blank);
       for (const c of state.connections) {
-        const opt = el2("option", undefined, c.model ? `${c.name} (${c.model})` : c.name);
+        const opt = el3("option", undefined, c.model ? `${c.name} (${c.model})` : c.name);
         opt.value = c.id;
         select.append(opt);
       }
       if (id && !state.connections.some((c) => c.id === id)) {
-        const missing = el2("option", undefined, "Saved connection unavailable");
+        const missing = el3("option", undefined, "Saved connection unavailable");
         missing.value = id;
         select.append(missing);
       }
@@ -3330,14 +3585,14 @@ ${state.stream.outputTail}`;
     zoneSelect.disabled = layers.length === 0;
     zoneSelect.replaceChildren();
     if (!layers.length) {
-      const empty = el2("option", undefined, "No maps available");
+      const empty = el3("option", undefined, "No maps available");
       empty.value = "";
       zoneSelect.append(empty);
     } else {
       const activeId = state.atlas?.maps?.[state.scale]?.id ?? null;
       for (const l of layers) {
         const isCurrent = l.id === activeId;
-        const opt = el2("option", undefined, `${l.name} (${l.tiles.length} ${l.tiles.length === 1 ? "tile" : "tiles"})${isCurrent ? " · Current" : ""}`);
+        const opt = el3("option", undefined, `${l.name} (${l.tiles.length} ${l.tiles.length === 1 ? "tile" : "tiles"})${isCurrent ? " · Current" : ""}`);
         opt.value = l.id;
         zoneSelect.append(opt);
       }
@@ -3349,7 +3604,7 @@ ${state.stream.outputTail}`;
       const floors = getFloors(layer);
       if (floors.length > 1) {
         for (const f of floors) {
-          const btn = el2("button", `la-btn${state.floor === f ? " la-btn-active" : ""}`, `F${f}`);
+          const btn = el3("button", `la-btn${state.floor === f ? " la-btn-active" : ""}`, `F${f}`);
           btn.type = "button";
           btn.addEventListener("click", () => {
             state.floor = f;

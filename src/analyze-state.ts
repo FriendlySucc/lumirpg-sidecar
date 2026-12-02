@@ -2,6 +2,7 @@ import {
   applyStateDelta, decodeText, escapeText, onlyKeys, plainObject, RECORDS, SCALAR_FIELDS, sectionRoot,
   SECTION_CONTAINERS, SECTION_SCALAR_CHILDREN, STATE_SECTIONS, type InternalState, type XmlNode,
 } from './internal-state.js'
+import { INVENTORY_FORMAT, ITEM_FIELDS, ITEM_CATEGORIES, ITEM_PLACEMENTS } from './inventory-contract.js'
 
 type Json = string | null | Json[] | View
 interface View { [key: string]: Json }
@@ -178,9 +179,10 @@ const LISTS: Record<string, Record<string, List>> = {
   chekhov: groups(SECTION_CONTAINERS.chekhov, 'bullet'),
 }
 
-export const ANALYZE_STATE_FORMAT = `statePatch: sparse JSON; omit unchanged keys ({} = no edit). Write nonblank strings, no markup, selectors, container replacements or deletions. Omit world.ct (turn counter).
+export const ANALYZE_STATE_FORMAT = `statePatch: sparse JSON; omit unchanged keys ({} = no edit). Write nonblank strings, no markup, selectors, container replacements or deletions except as specified for inventory. Omit world.ct (turn counter).
 Direct fields (read/write), e.g. {"world":{"user_pos":"By the bench"}}:
 ${Object.entries(FIELDS).map(([name, fields]) => `${name}: ${fields.join(' ')}`).join('\n')}
+${INVENTORY_FORMAT}
 Named tables (read/write): exact identity key → changed fields, e.g. {"onscreen":{"Kris Lyons":{"residualMood":"shaken"}}}. New keys with fields add rows. Never trim/rename identities. dam keys A→B; pair keys A↔B.
 ${Object.entries(NAMED).filter(([name]) => name !== 'entityMem').map(([name, spec]) => `${name}: ${spec.fields.join(' ')}`).join('\n')}
 locations: {"loc_rend":{"exact id":{"name":"North dock"}}}; loc_load same. Fields: ${LOCATION_FIELDS.join(' ')}.
@@ -283,6 +285,133 @@ function writeRosters(section: (name: string) => Children, changes: Record<strin
   }
 }
 
+const ITEM_SPEC = { tag: 'item', identity: 'id', fields: ITEM_FIELDS }
+const BALANCE_SPEC = { tag: 'balance', identity: 'currency', fields: ['amount'] }
+
+/** Text runs between immediate children, never the text of their descendants. */
+function directTextRuns(xml: string, node: XmlNode): string[] {
+  let start = node.openEnd
+  return [...node.children, {start:node.closeStart, end:node.closeStart}].map(child => {
+    const text = textRuns(xml, {...node, openEnd:start, closeStart:child.start}).map(run => run.value).join('')
+    start = child.end
+    return text
+  })
+}
+
+function inventoryRows(xml: string, root?: XmlNode) {
+  const legacy: XmlNode[] = []
+  const select = (tag: string, spec: Named) => {
+    let selected: XmlNode | undefined
+    for (const node of direct(root, tag)) {
+      const keys = new Set<string>()
+      const table = !directTextRuns(xml, node).some(text => text.replace(/\u2800/g, ' ').trim()) && node.children.every(row => {
+        const ids = direct(row, spec.identity)
+        const key = ids.length === 1 ? scalar(xml, ids[0]) : undefined
+        if (row.name !== spec.tag || !key?.trim() || ['__proto__','constructor','prototype'].includes(key) || keys.has(key)) return false
+        keys.add(key)
+        return true
+      })
+      if (table && !selected) selected = node
+      else legacy.push(node)
+    }
+    return selected
+  }
+  const items = select('items', ITEM_SPEC), wallet = select('wallet', BALANCE_SPEC)
+  const rows = indexRows(xml, items, ITEM_SPEC)
+  const balances = indexRows(xml, wallet, BALANCE_SPEC)
+  return { items, wallet, rows, balances, legacy:legacy.sort((a,b) => a.start - b.start) }
+}
+
+function legacyInventoryText(xml: string, node: XmlNode): string[] {
+  if (/(?:^|:)(?:ledger|activation|details)$|^ledger:/i.test(node.name)) return []
+  if (!node.children.length) {
+    const text = scalar(xml, node)?.replace(/\u2800/g, ' ').trim()
+    return text ? [text] : []
+  }
+  // Only read direct text spans, then descend into the already parsed children.
+  const content: string[] = []
+  for (const [index, segment] of directTextRuns(xml, node).entries()) {
+    const text = segment.replace(/\u2800/g, ' ').trim()
+    if (text && !MARKUP.test(text)) content.push(text)
+    const child = node.children[index]
+    if (child) content.push(...legacyInventoryText(xml, child))
+  }
+  return content
+}
+
+function writeInventory(root: Children, raw: unknown): void {
+  const patch = plainObject(raw, 'inventory patch')
+  const { items, wallet, ...fields } = patch
+  writeFields(root, fields, SCALAR_FIELDS.inv)
+  if (!Object.hasOwn(patch, 'items') && !Object.hasOwn(patch, 'wallet')) return
+  const original = inventoryRows(root.xml, root.node)
+  const updateTable = (tag: 'items' | 'wallet', patch: unknown, spec: Named, nodes: Map<string, XmlNode>) => {
+    const parent = new Children(root.xml, tag, original[tag])
+    for (const [key, raw] of Object.entries(plainObject(patch, `inv.${tag}`))) {
+      identity(key, tag)
+      if (tag === 'items' && !/^[a-z][a-z0-9-]{0,63}$/.test(key)) throw new Error(`Invalid inventory item ID: ${key}`)
+      const node = nodes.get(key)
+      if (raw === null) {
+        if (!node) throw new Error(`Unknown ${tag} entry: ${key}`)
+        parent.replacements.set(node, '')
+        continue
+      }
+      const row = new Children(root.xml, spec.tag, node)
+      const change = plainObject(tag === 'wallet' ? {amount: raw} : raw, `inventory entry ${key}`)
+      onlyKeys(change, spec.fields, `inventory entry ${key}`)
+      if (tag === 'items' && !node) plainText(change.name, `item ${key} name`)
+      for (const [field, value] of Object.entries(change)) {
+        const old = single(node, field)
+        if (tag === 'items' && field !== 'name' && value === '') {
+          if (old) {
+            if (old.children.length) throw new Error(`Non-scalar item ${key}.${field}`)
+            row.replacements.set(old, '')
+          }
+        } else setLeaf(row, old, field, value)
+      }
+      finishRow(parent, row, spec, key)
+    }
+    if (parent.node) root.replacements.set(parent.node, parent.render())
+    else root.added += parent.render()
+  }
+  if (Object.hasOwn(patch, 'items')) updateTable('items', items, ITEM_SPEC, original.rows)
+  if (Object.hasOwn(patch, 'wallet')) updateTable('wallet', wallet, BALANCE_SPEC, original.balances)
+  const xml = root.render()
+  if (!xml) return
+  validateInventorySection(xml)
+}
+
+export function validateInventorySection(xml: string, allowLegacyTables = true): void {
+  const next = inventoryRows(xml, sectionRoot(xml, 'inv'))
+  if (!allowLegacyTables && next.legacy.length) throw new Error('Use structured inventory items and balances, not prose tables')
+  if (!next.items && !next.wallet) return
+  if ((next.items && next.items.children.length !== next.rows.size) ||
+      (next.wallet && next.wallet.children.length !== next.balances.size)) throw new Error('Invalid inventory table contents')
+  const rows = new Map([...next.rows].map(([id,row]) => [id, readFields(xml, row, ITEM_FIELDS)]))
+  for (const [id, row] of rows) {
+    if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) throw new Error(`Invalid inventory item ID: ${id}`)
+    if (next.rows.get(id)!.children.length !== 1 + Object.keys(row).length) throw new Error(`Invalid fields for inventory item ${id}`)
+    plainText(row.name, `item ${id} name`)
+    if (row.category !== undefined && !ITEM_CATEGORIES.some(c => c === row.category)) throw new Error(`Invalid category for ${id}`)
+    if (row.placement !== undefined && !ITEM_PLACEMENTS.some(p => p === row.placement)) throw new Error(`Invalid placement for ${id}`)
+    if (row.quantity !== undefined && (typeof row.quantity !== 'string' || !/^[1-9][0-9]*$/.test(row.quantity) || !Number.isSafeInteger(Number(row.quantity)))) throw new Error(`Invalid quantity for ${id}`)
+    if (row.parent !== undefined) {
+      if (typeof row.parent !== 'string' || rows.get(row.parent)?.category !== 'container' || row.placement !== undefined || row.place !== undefined) throw new Error(`Invalid container for ${id}`)
+      const chain = new Set([id])
+      let at: Json | undefined = row.parent
+      while (typeof at === 'string') {
+        if (chain.has(at)) throw new Error(`Inventory container cycle for ${id}`)
+        chain.add(at)
+        at = rows.get(at)?.parent
+      }
+    }
+  }
+  for (const [key, node] of next.balances) {
+    const amount = readFields(xml, node, BALANCE_SPEC.fields).amount
+    if (node.children.length !== 2 || typeof amount !== 'string' || !/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(amount)) throw new Error(`Invalid wallet amount for ${key}`)
+  }
+}
+
 function readSection(xml: string, root: XmlNode, name: string): View {
   if (Object.hasOwn(NAMED, name)) return readNamed(xml, root, NAMED[name])
   if (name === 'locations') {
@@ -293,6 +422,14 @@ function readSection(xml: string, root: XmlNode, name: string): View {
     return out
   }
   const out = readFields(xml, root, FIELDS[name] ?? [])
+  if (name === 'inv') {
+    const {items, wallet, legacy} = inventoryRows(xml, root)
+    if (items) out.items = readNamed(xml, items, ITEM_SPEC)
+    if (wallet) out.wallet = Object.fromEntries(Object.entries(readNamed(xml, wallet, BALANCE_SPEC)).flatMap(([key, row]) =>
+      row && typeof row === 'object' && !Array.isArray(row) && typeof row.amount === 'string' ? [[key, row.amount]] : []))
+    const notes = legacy.flatMap(node => legacyInventoryText(xml, node))
+    if (notes.length) out.legacyInventory = notes
+  }
   for (const [key, { tag, group }] of Object.entries(LISTS[name] ?? {})) {
     const container = group ? single(root, group) : root
     const items = direct(container, tag)
@@ -322,6 +459,7 @@ function writeList(root: Children, spec: List, patch: unknown): void {
 }
 
 function writeSection(root: Children, name: string, patch: unknown): void {
+  if (name === 'inv') return writeInventory(root, patch)
   if (Object.hasOwn(NAMED, name)) return writeNamed(root, patch, NAMED[name])
   const changes = plainObject(patch, name)
   if (name === 'locations') {

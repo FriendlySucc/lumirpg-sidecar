@@ -40,6 +40,12 @@ simulation after every reply.
     roads, and character pins.
 - **Incremental updates**: omitted records and fields are preserved; memory is
   append-only. Existing content is never replaced by a partial model response.
+- **Inventory**: see equipped, carried and stashed gear separately; open bags to
+  inspect their contents, search tracked items and notes, and view recorded
+  balances by currency. Analyze updates affected items independently, and the
+  turn recap shows confirmed count, equipment and balance changes. Old text
+  inventories stay readable. No migration is required; run Rebuild if you want
+  Atlas to reconstruct the whole inventory as individual records from the story.
 - **State browser**: three dropdowns select the map or grouped state views.
   State is rendered as inert text. Ledger content appears only after an
   unambiguous `REVEALED` activation.

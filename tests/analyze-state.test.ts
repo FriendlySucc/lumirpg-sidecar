@@ -1,6 +1,43 @@
 import { expect, test } from 'bun:test'
 import { applyAnalyzeState, projectAnalyzeState } from '../src/analyze-state.js'
 import { migrateLastInternalState, renderStateForPrompt, STATE_SECTIONS } from '../src/internal-state.js'
+import { encodeStoredState, decodeStoredState } from '../src/state-storage.js'
+
+test('legacy item and wallet markup survives unrelated and structured patches', () => {
+  const xml = '<state:inv><items><item>Brass compass</item></items><wallet>40 Crowns</wallet></state:inv>'
+  const current = {sections:{inv:xml}}
+  expect(projectAnalyzeState(current).inv).toEqual({legacyInventory:['Brass compass','40 Crowns']})
+  expect(applyAnalyzeState(current, {world:{time:'Morning'}}).sections.inv).toBe(xml)
+  const next = applyAnalyzeState(current, {inv:{items:{coat:{name:'Raincoat'}}}})
+  expect(projectAnalyzeState(next).inv).toEqual({legacyInventory:['Brass compass','40 Crowns'],items:{coat:{name:'Raincoat'}}})
+  expect(next.sections.inv).toContain('<items><item>Brass compass</item></items><wallet>40 Crowns</wallet>')
+})
+
+test('structured inventory patches keep stacks, equipment, containers and unrelated balances independent', () => {
+  const initial = applyAnalyzeState({ sections: {} }, { inv: {
+    items: {
+      satchel: {name:'Canvas satchel',category:'container',placement:'carried'},
+      tonic: {name:'Bitter tonic',category:'consumable',quantity:'3',parent:'satchel',note:'From the ferry medic'},
+      coat: {name:'Raincoat',category:'gear',placement:'carried',condition:'Patched cuff'},
+    }, wallet: { Crowns: '40', Tokens:'2' },
+  } })
+  const next = applyAnalyzeState(initial, { inv: {items:{tonic:{quantity:'2'},coat:{placement:'equipped',place:'Outerwear'}},wallet:{Crowns:'32'}} })
+  const view = projectAnalyzeState(decodeStoredState(encodeStoredState(next)))
+  expect(view.inv).toEqual({items:{
+    satchel:{name:'Canvas satchel',category:'container',placement:'carried'},
+    tonic:{name:'Bitter tonic',category:'consumable',quantity:'2',parent:'satchel',note:'From the ferry medic'},
+    coat:{name:'Raincoat',category:'gear',placement:'equipped',place:'Outerwear',condition:'Patched cuff'},
+  },wallet:{Crowns:'32',Tokens:'2'}})
+  expect(projectAnalyzeState(initial).inv).not.toEqual(view.inv)
+  expect(renderStateForPrompt(next)).toContain('Patched cuff')
+  expect(() => applyAnalyzeState(next, { inv:{items:{satchel:null}} })).toThrow('tonic')
+  expect(() => applyAnalyzeState(next, { inv:{items:{tonic:{quantity:'-1'}}} })).toThrow('quantity')
+  expect(() => applyAnalyzeState(next, { inv:{items:{satchel:{parent:'tonic',placement:''},tonic:{category:'container'}}} })).toThrow('cycle')
+  expect(() => applyAnalyzeState(next, { inv:{items:{tonic:{placement:'equipped'}}} })).toThrow('container')
+  const spent = applyAnalyzeState(next, { inv:{items:{tonic:null},wallet:{Tokens:'0'}} })
+  expect(projectAnalyzeState(spent).inv.items).not.toHaveProperty('tonic')
+  expect(projectAnalyzeState(spent).inv.wallet).toEqual({Crowns:'32',Tokens:'0'})
+})
 
 test('a migrated snapshot exposes only decoded schema fields; an empty or same-value edit is byte-exact', () => {
   const ledger = '<details class="ldg-source"><activation>DORMANT</activation><stat>private</stat></details>'
