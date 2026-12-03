@@ -4,7 +4,7 @@ import { createHash as createHash2 } from "crypto";
 
 // src/geometry.ts
 var SCALES = ["local", "region", "world"];
-var VALID_KINDS = new Set([
+var TILE_KINDS = [
   "room",
   "hallway",
   "street",
@@ -22,7 +22,8 @@ var VALID_KINDS = new Set([
   "ruin",
   "exit",
   "other"
-]);
+];
+var VALID_KINDS = new Set(TILE_KINDS);
 var VALID_STATUSES = new Set([
   "current",
   "visited",
@@ -233,11 +234,11 @@ function finiteNumber(value, fallback) {
 function snapGrid(value, step = 5) {
   return Math.round(value / step) * step;
 }
-function normalizeKind(raw, scale) {
+function classifyTileKind(raw) {
   const s = cleanText(raw, 40).toLowerCase().replace(/[\s-]+/g, "_");
   if (VALID_KINDS.has(s))
     return s;
-  if (/sea|ocean|lake|river|bay|harbor|canal|water/.test(s))
+  if (s === "bay" || /(?:^|_)(?:sea|ocean|lake|river|harbor|canal|water)(?:_|$)/.test(s))
     return "water";
   if (/mount|peak|ridge|cliff|crag/.test(s))
     return "mountain";
@@ -263,11 +264,13 @@ function normalizeKind(raw, scale) {
     return "district";
   if (/city|town|village|settlement|camp|outpost|hub/.test(s))
     return "settlement";
-  if (/exit|gate|door|portal|station/.test(s))
+  if (/exit|entrance|entryway|gate|door|portal|station/.test(s))
     return "exit";
   if (/landmark|tower|shrine|monument/.test(s))
     return "landmark";
-  return scale === "local" ? "room" : scale === "region" ? "district" : "region";
+}
+function normalizeKind(raw, scale) {
+  return classifyTileKind(raw) ?? (scale === "local" ? "room" : scale === "region" ? "district" : "region");
 }
 function normalizeStatus(raw) {
   const s = cleanText(raw, 32).toLowerCase();
@@ -1999,7 +2002,6 @@ function localZoneIndex(atlas) {
 }
 
 // src/analyze-map.ts
-var KINDS = ["room", "hallway", "street", "shop", "landmark", "settlement", "district", "region", "kingdom", "mountain", "water", "forest", "desert", "marsh", "ruin", "exit", "other"];
 var STATUSES = ["current", "visited", "known", "rumored", "locked", "unexplored"];
 var ROADS = ["road", "path", "door", "stairs", "transit", "sea_route"];
 var TILE_FIELDS = ["id", "name", "kind", "status", "x", "y", "w", "h", "floor", "sizeLabel", "color", "summary", "basis"];
@@ -2008,7 +2010,7 @@ var PRESENCE = ["confirmed", "last_known", "simulated"];
 var ANALYZE_MAP_FORMAT = `Read atlas.maps[scale]: .id is the active map; .tiles[].id identifies a tile; .tiles[].pins[] gives its occupants (id, name, isPlayer); .roads[] uses endpoint tile IDs. Use exact saved IDs/names, not display labels for tile IDs.
 Write mapPatch:{} for no map change. Only keys: movePins, local, region, world, localZones. On a significant arrival, localZones can add connected plans for relevant nearby sites: [{id,name,tiles,roads}], without a current tile or player pin. Omit if not needed. For a tile crossing use {"movePins":[{"scale":"local","name":"Kris Lyons","toTile":"stable_id"}]}. One move per saved pin per scale; pinId may replace or disambiguate name. toTile may be added in this patch. An optional presence (confirmed|last_known|simulated) updates the NPC's provenance; use the same destination to update provenance without moving. Never simulate the player. Never rebuild pins or move other scales by inference. Player moves set currentTileId, activeFloor and tile status automatically.
 Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id not in atlas.chartedZones starts a new map: give its name and at least one named tile. For a saved local zone, supply only its id and currentTileId (optionally the matching activeFloor). New IDs are lowercase slugs with hyphens or underscores (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
-Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${KINDS.join("|")}; status: ${STATUSES.join("|")}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). New schematic tiles and routes may carry basis:"charted". Pin: {id,name,x?,y?,note?,color?,isPlayer?,presence?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join("|")}. Reference only tiles on the resulting map. Omit unchanged geometry.`;
+Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${TILE_KINDS.join("|")} (use other if no category fits; put specific descriptions in name or summary); status: ${STATUSES.join("|")}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). New schematic tiles and routes may carry basis:"charted". Pin: {id,name,x?,y?,note?,color?,isPlayer?,presence?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join("|")}. Reference only tiles on the resulting map. Omit unchanged geometry.`;
 function invalid(path, reason) {
   throw new Error(`${path}: ${reason}`);
 }
@@ -2117,8 +2119,12 @@ function editTile(row, old, id, scale, i, path) {
       invalid(`${path}.basis`, "cannot reclassify saved geometry");
     tile.basis = choice(row.basis, ["charted"], `${path}.basis`);
   }
-  if ("kind" in row)
-    tile.kind = choice(row.kind, KINDS, `${path}.kind`);
+  if ("kind" in row) {
+    const field = `${path}.kind`;
+    const label = text(row.kind, field).trim();
+    const exact = TILE_KINDS.find((kind) => kind === label.toLowerCase());
+    tile.kind = exact ?? (old ? invalid(field, `unrecognized tile kind ${JSON.stringify(label.slice(0, 64))}; expected ${TILE_KINDS.join("|")}`) : classifyTileKind(label) ?? "other");
+  }
   if ("status" in row)
     tile.status = choice(row.status, STATUSES, `${path}.status`);
   if ("floor" in row)
@@ -2536,6 +2542,7 @@ Map geometry rules (REQUIRED for readable maps):
 - Coordinates (x, y, w, h) MUST be multiples of 5 on a 2D plane (+X east, +Y south), centered near (0, 0). NEVER use tiny 1-4 unit sizes.
 - Vary tile w and h by importance and scale so maps look organic and labels fit: local rooms/stalls 10-25 (hallways 5-10 wide, plazas/halls 20-30); region/world districts & realms 15-35 (major capitals/heartlands wider than borderlands/passes).
 - Pack areas that are established to touch so they share exact edges (e.g. A.x + A.w === B.x). Keep distant or unlinked hubs distinct. Where coordinates are not established, use schematic placement without asserting exact distances or directions in text.
+- Tile kind must be one of ${TILE_KINDS.join(", ")}. Use other if none fits, and put labels like "Work bay" in name or summary.
 - Every new tile needs id, name, kind, status, x, y, w, h, sizeLabel (e.g. "15 m", "2 km", "400 km"), summary, features, color (muted hex on region/world), and pins (player pin with isPlayer:true on the current tile where placed, never on inactive plans, plus supported NPC pins). Unknown or hidden details must not be disclosed as fact.
 
 Map provenance: new schematic tiles and routes use basis:"charted" (stays fixed once saved, not proof of exploration); keep unvisited interiors unexplored. Use lowercase IDs of up to 64 characters: letters, digits, single hyphens or underscores. Match route endpoints to the exact tile IDs. A pin needs id and name; NPC presence is confirmed, last_known, or simulated. Use only road, path, door, stairs, transit, sea_route for kind; write details like "Staff door" in label instead of kind.

@@ -43,6 +43,33 @@ test('Rebuild accepts a hyphenated local plan with named pins and unambiguous ro
   expect(entered.map.maps.local.currentTileId).toBe('studio-front')
 })
 
+test('charted tile labels do not block Rebuild or Analyze or change the saved topology', () => {
+  const atlas = emptyAtlasState('fixture')
+  const draft = {localZones:[{...home, tiles:[
+    {...room, kind:'  Building Entrance  '},
+    {...hall, kind:'service corridor'},
+    {...room, id:'work-bay', name:'Repair Bay', kind:'work bay', x:25, floor:2},
+  ], roads:[...home.roads,{from:'hall',to:'work-bay',kind:'door'}]}]}
+  for (const result of [applyMapDelta(atlas, draft), finishAnalyze(JSON.stringify({statePatch:{},mapPatch:draft}),atlas,state).map]) {
+    const [zone] = result.chartedZones ?? []
+    expect(zone.tiles.map(t => [t.id,t.name,t.kind,t.status])).toEqual([
+      ['lobby','Lobby','exit','unexplored'],['hall','Second-floor landing','hallway','unexplored'],['work-bay','Repair Bay','other','unexplored'],
+    ])
+    expect(zone.roads.map(r => [r.from,r.to])).toEqual([['lobby','hall'],['hall','work-bay']])
+    expect(zone.currentTileId).toBeNull()
+  }
+})
+
+test('map kinds still reject malformed values and invalid changes to saved tiles with actionable errors', () => {
+  const atlas = emptyAtlasState('fixture')
+  expect(() => applyMapDelta(atlas,{localZones:[{...home,tiles:[{...room,kind:{category:'exit'}},hall]}]}))
+    .toThrow(/localZones\[0\].tiles\[0\].kind: expected a nonempty string/)
+  const saved = applyMapDelta(atlas,{local:home})
+  const raw = JSON.stringify({statePatch:{},mapPatch:{local:{tiles:[{id:'lobby',kind:'unknown-new-kind'}]}}})
+  expect(() => finishAnalyze(raw,saved,state)).toThrow(/tiles\[0\].kind: .*unknown-new-kind/)
+  expect(saved.maps.local.tiles[0].kind).toBe('room')
+})
+
 test('local plan errors identify the field and never permit a player focus or an unrecognized route', () => {
   const atlas = emptyAtlasState('fixture')
   const apply = (plan: unknown) => applyMapDelta(atlas, {localZones:[plan]})

@@ -1,4 +1,4 @@
-import { extractJsonObject } from './geometry.js'
+import { extractJsonObject, TILE_KINDS } from './geometry.js'
 import type { AtlasState } from './types.js'
 import type { PromptMessage } from './prompt.js'
 import { STATE_SECTIONS, renderStateForPrompt, type InternalState } from './internal-state.js'
@@ -85,6 +85,7 @@ Map geometry rules (REQUIRED for readable maps):
 - Coordinates (x, y, w, h) MUST be multiples of 5 on a 2D plane (+X east, +Y south), centered near (0, 0). NEVER use tiny 1-4 unit sizes.
 - Vary tile w and h by importance and scale so maps look organic and labels fit: local rooms/stalls 10-25 (hallways 5-10 wide, plazas/halls 20-30); region/world districts & realms 15-35 (major capitals/heartlands wider than borderlands/passes).
 - Pack areas that are established to touch so they share exact edges (e.g. A.x + A.w === B.x). Keep distant or unlinked hubs distinct. Where coordinates are not established, use schematic placement without asserting exact distances or directions in text.
+- Tile kind must be one of ${TILE_KINDS.join(', ')}. Use other if none fits, and put labels like "Work bay" in name or summary.
 - Every new tile needs id, name, kind, status, x, y, w, h, sizeLabel (e.g. "15 m", "2 km", "400 km"), summary, features, color (muted hex on region/world), and pins (player pin with isPlayer:true on the current tile where placed, never on inactive plans, plus supported NPC pins). Unknown or hidden details must not be disclosed as fact.
 
 Map provenance: new schematic tiles and routes use basis:"charted" (stays fixed once saved, not proof of exploration); keep unvisited interiors unexplored. Use lowercase IDs of up to 64 characters: letters, digits, single hyphens or underscores. Match route endpoints to the exact tile IDs. A pin needs id and name; NPC presence is confirmed, last_known, or simulated. Use only road, path, door, stairs, transit, sea_route for kind; write details like "Staff door" in label instead of kind.

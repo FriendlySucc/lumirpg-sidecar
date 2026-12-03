@@ -1,5 +1,5 @@
 // src/geometry.ts
-var VALID_KINDS = new Set([
+var TILE_KINDS = [
   "room",
   "hallway",
   "street",
@@ -17,7 +17,8 @@ var VALID_KINDS = new Set([
   "ruin",
   "exit",
   "other"
-]);
+];
+var VALID_KINDS = new Set(TILE_KINDS);
 var VALID_STATUSES = new Set([
   "current",
   "visited",

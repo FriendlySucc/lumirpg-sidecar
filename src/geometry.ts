@@ -2,11 +2,12 @@ import type { AtlasState, MapLayer, Pin, Road, Scale, Tile, TileKind, TileStatus
 
 export const SCALES: Scale[] = ['local', 'region', 'world']
 
-const VALID_KINDS = new Set<TileKind>([
+export const TILE_KINDS = [
   'room', 'hallway', 'street', 'shop', 'landmark', 'settlement', 'district',
   'region', 'kingdom', 'mountain', 'water', 'forest', 'desert', 'marsh',
   'ruin', 'exit', 'other',
-])
+] as const satisfies readonly TileKind[]
+const VALID_KINDS = new Set<TileKind>(TILE_KINDS)
 
 const VALID_STATUSES = new Set<TileStatus>([
   'current', 'visited', 'known', 'rumored', 'locked', 'unexplored',
@@ -299,10 +300,12 @@ function snapGrid(value: number, step = 5): number {
   return Math.round(value / step) * step
 }
 
-function normalizeKind(raw: unknown, scale: Scale): TileKind {
+export function classifyTileKind(raw: unknown): TileKind | undefined {
   const s = cleanText(raw, 40).toLowerCase().replace(/[\s-]+/g, '_')
   if (VALID_KINDS.has(s as TileKind)) return s as TileKind
-  if (/sea|ocean|lake|river|bay|harbor|canal|water/.test(s)) return 'water'
+  // A repair/work/loading bay is not a body of water. A bare "bay" is
+  // accepted; named waterways can use a more specific water descriptor.
+  if (s === 'bay' || /(?:^|_)(?:sea|ocean|lake|river|harbor|canal|water)(?:_|$)/.test(s)) return 'water'
   if (/mount|peak|ridge|cliff|crag/.test(s)) return 'mountain'
   if (/forest|wood|jungle|grove/.test(s)) return 'forest'
   if (/desert|dune|waste|badland/.test(s)) return 'desert'
@@ -315,9 +318,12 @@ function normalizeKind(raw: unknown, scale: Scale): TileKind {
   if (/region|province|sector|territory/.test(s)) return 'region'
   if (/district|ward|borough|zone/.test(s)) return 'district'
   if (/city|town|village|settlement|camp|outpost|hub/.test(s)) return 'settlement'
-  if (/exit|gate|door|portal|station/.test(s)) return 'exit'
+  if (/exit|entrance|entryway|gate|door|portal|station/.test(s)) return 'exit'
   if (/landmark|tower|shrine|monument/.test(s)) return 'landmark'
-  return scale === 'local' ? 'room' : scale === 'region' ? 'district' : 'region'
+}
+
+function normalizeKind(raw: unknown, scale: Scale): TileKind {
+  return classifyTileKind(raw) ?? (scale === 'local' ? 'room' : scale === 'region' ? 'district' : 'region')
 }
 
 function normalizeStatus(raw: unknown): TileStatus {

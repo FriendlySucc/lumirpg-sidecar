@@ -1,8 +1,7 @@
-import { emptyLayer, isMapId, isValidHexColor, resolveOverlaps, SCALES, slugify } from './geometry.js'
+import { classifyTileKind, emptyLayer, isMapId, isValidHexColor, resolveOverlaps, SCALES, slugify, TILE_KINDS } from './geometry.js'
 import { addChartedZones, archiveLocalZone, chooseLocalZone } from './charted-zones.js'
 import type { AtlasState, MapLayer, Pin, Road, Scale, Tile } from './types.js'
 
-const KINDS = ['room', 'hallway', 'street', 'shop', 'landmark', 'settlement', 'district', 'region', 'kingdom', 'mountain', 'water', 'forest', 'desert', 'marsh', 'ruin', 'exit', 'other'] as const
 const STATUSES = ['current', 'visited', 'known', 'rumored', 'locked', 'unexplored'] as const
 const ROADS = ['road', 'path', 'door', 'stairs', 'transit', 'sea_route'] as const
 const TILE_FIELDS = ['id', 'name', 'kind', 'status', 'x', 'y', 'w', 'h', 'floor', 'sizeLabel', 'color', 'summary', 'basis']
@@ -12,7 +11,7 @@ const PRESENCE = ['confirmed', 'last_known', 'simulated'] as const
 export const ANALYZE_MAP_FORMAT = `Read atlas.maps[scale]: .id is the active map; .tiles[].id identifies a tile; .tiles[].pins[] gives its occupants (id, name, isPlayer); .roads[] uses endpoint tile IDs. Use exact saved IDs/names, not display labels for tile IDs.
 Write mapPatch:{} for no map change. Only keys: movePins, local, region, world, localZones. On a significant arrival, localZones can add connected plans for relevant nearby sites: [{id,name,tiles,roads}], without a current tile or player pin. Omit if not needed. For a tile crossing use {"movePins":[{"scale":"local","name":"Kris Lyons","toTile":"stable_id"}]}. One move per saved pin per scale; pinId may replace or disambiguate name. toTile may be added in this patch. An optional presence (confirmed|last_known|simulated) updates the NPC's provenance; use the same destination to update provenance without moving. Never simulate the player. Never rebuild pins or move other scales by inference. Player moves set currentTileId, activeFloor and tile status automatically.
 Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id not in atlas.chartedZones starts a new map: give its name and at least one named tile. For a saved local zone, supply only its id and currentTileId (optionally the matching activeFloor). New IDs are lowercase slugs with hyphens or underscores (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
-Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${KINDS.join('|')}; status: ${STATUSES.join('|')}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). New schematic tiles and routes may carry basis:"charted". Pin: {id,name,x?,y?,note?,color?,isPlayer?,presence?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join('|')}. Reference only tiles on the resulting map. Omit unchanged geometry.`
+Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${TILE_KINDS.join('|')} (use other if no category fits; put specific descriptions in name or summary); status: ${STATUSES.join('|')}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). New schematic tiles and routes may carry basis:"charted". Pin: {id,name,x?,y?,note?,color?,isPlayer?,presence?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join('|')}. Reference only tiles on the resulting map. Omit unchanged geometry.`
 
 type Row = Record<string, unknown>
 
@@ -112,7 +111,16 @@ function editTile(row: Row, old: Tile | undefined, id: string, scale: Scale, i: 
     if (old && old.basis !== 'charted') invalid(`${path}.basis`, 'cannot reclassify saved geometry')
     tile.basis = choice(row.basis, ['charted'] as const, `${path}.basis`)
   }
-  if ('kind' in row) tile.kind = choice(row.kind, KINDS, `${path}.kind`)
+  if ('kind' in row) {
+    const field = `${path}.kind`
+    const label = text(row.kind, field).trim()
+    const exact = TILE_KINDS.find(kind => kind === label.toLowerCase())
+    // New tiles can have a descriptive category. It only controls presentation.
+    // Changes to the category of an existing tile must be explicit.
+    tile.kind = exact ?? (old
+      ? invalid(field, `unrecognized tile kind ${JSON.stringify(label.slice(0,64))}; expected ${TILE_KINDS.join('|')}`)
+      : classifyTileKind(label) ?? 'other')
+  }
   if ('status' in row) tile.status = choice(row.status, STATUSES, `${path}.status`)
   if ('floor' in row) tile.floor = floor(row.floor, scale, `${path}.floor`)
   for (const [key, addKey] of [['features', 'addFeatures'], ['connections', 'addConnections'], ['pins', 'addPins']] as const) {
