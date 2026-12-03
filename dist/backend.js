@@ -43,6 +43,12 @@ function slugify(raw, fallback = "tile") {
   const cleaned = raw.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
   return cleaned || fallback;
 }
+function isMapId(value) {
+  return typeof value === "string" && value.length <= 64 && /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/.test(value);
+}
+function normalizedMapId(value, fallback = "") {
+  return isMapId(value) ? value : slugify(value, fallback);
+}
 function cleanText(value, maxLen = 280) {
   if (typeof value !== "string")
     return "";
@@ -304,7 +310,7 @@ function normalizePin(raw, tileW, tileH, index) {
     ny = 0.35 + Math.floor(index / cols) * 0.25;
   }
   return {
-    id: slugify(cleanText(row.id, 64) || name, `pin_${index}`),
+    id: normalizedMapId(cleanText(row.id, 64) || name, `pin_${index}`),
     name,
     x: clamp(nx, 0.14, 0.86),
     y: clamp(ny, 0.22, 0.84),
@@ -416,7 +422,7 @@ function sanitizeLayer(raw, scale, previous) {
     const name = cleanText(row.name, 90);
     if (!name)
       continue;
-    let id = slugify(cleanText(row.id, 64) || name, `${scale}_tile_${i}`);
+    let id = normalizedMapId(cleanText(row.id, 64) || name, `${scale}_tile_${i}`);
     while (seenIds.has(id))
       id = `${id}_${i}`;
     seenIds.add(id);
@@ -432,7 +438,7 @@ function sanitizeLayer(raw, scale, previous) {
     const features = Array.isArray(row.features) ? row.features.map((f) => cleanText(f, 120)).filter(Boolean).slice(0, 10) : [];
     const rawPins = Array.isArray(row.pins) ? row.pins : [];
     const pins = spreadPins(rawPins.map((p, idx) => normalizePin(p, w, h, idx)).filter((p) => p !== null).slice(0, scale === "local" ? 16 : 128));
-    const connections = Array.isArray(row.connections) ? Array.from(new Set(row.connections.map((c) => slugify(cleanText(c, 64), "")).filter((c) => c && c !== id))).slice(0, 12) : [];
+    const connections = Array.isArray(row.connections) ? Array.from(new Set(row.connections.map((c) => normalizedMapId(cleanText(c, 64))).filter((c) => c && c !== id))).slice(0, 12) : [];
     const status = normalizeStatus(row.status);
     const kind = normalizeKind(row.kind, scale);
     tiles.push({
@@ -466,8 +472,8 @@ function sanitizeLayer(raw, scale, previous) {
     if (!item || typeof item !== "object")
       continue;
     const r = item;
-    const from = slugify(cleanText(r.from, 64), "");
-    const to = slugify(cleanText(r.to, 64), "");
+    const from = normalizedMapId(cleanText(r.from, 64));
+    const to = normalizedMapId(cleanText(r.to, 64));
     if (!from || !to || from === to || !tileIdSet.has(from) || !tileIdSet.has(to))
       continue;
     const key = from < to ? `${from}::${to}` : `${to}::${from}`;
@@ -492,12 +498,12 @@ function sanitizeLayer(raw, scale, previous) {
       }
     }
   }
-  const rawCurrent = slugify(cleanText(obj.currentTileId ?? obj.current_tile_id, 64), "");
+  const rawCurrent = normalizedMapId(cleanText(obj.currentTileId ?? obj.current_tile_id, 64));
   const currentTileId = tileIdSet.has(rawCurrent) ? rawCurrent : repairedTiles.find((t) => t.status === "current")?.id ?? null;
   const currentTile = repairedTiles.find((t) => t.id === currentTileId);
   const activeFloor = scale === "local" ? currentTile?.floor ?? Math.round(finiteNumber(obj.activeFloor ?? obj.active_floor, 0)) : 0;
   return {
-    id: slugify(cleanText(obj.id, 64) || `${scale}_map`, `${scale}_map`),
+    id: normalizedMapId(cleanText(obj.id, 64), `${scale}_map`),
     name: cleanText(obj.name, 80) || (scale === "local" ? "Local" : scale === "region" ? "Region" : "World"),
     scale,
     currentTileId,
@@ -1913,19 +1919,41 @@ function addChartedZones(atlas, raw, build) {
   if (raw.length + saved.length > MAX_ZONES)
     throw new Error("mapPatch.localZones: at most 20 saved local plans");
   const ids = new Set([...saved.map((z) => z.id), atlas.maps.local.id]);
-  const zones = raw.map((value) => {
+  const zones = raw.map((value, index) => {
+    const path = `mapPatch.localZones[${index}]`;
     if (!value || typeof value !== "object" || Array.isArray(value))
-      throw new Error("Invalid local zone");
-    const { id, name, tiles, roads } = value;
-    if (typeof id !== "string" || !id || slugify(id, "") !== id || typeof name !== "string" || !name.trim() || !Array.isArray(tiles) || !tiles.length || tiles.length > 40 || roads !== undefined && (!Array.isArray(roads) || roads.length > 100) || Object.keys(value).some((k) => !["id", "name", "tiles", "roads"].includes(k)))
-      throw new Error("Invalid local zone: provide id, name, tiles and roads only");
-    if (ids.has(id))
-      throw new Error(`Local zone ${id} is already charted; reuse it`);
-    ids.add(id);
-    if (tiles.some((t) => Array.isArray(t?.pins) && t.pins.some((p) => p?.isPlayer || p?.is_player))) {
-      throw new Error("A charted local zone cannot place the player");
+      throw new Error(`${path}: expected a zone object`);
+    const draft = value;
+    const { id, name, tiles, roads, scale, currentTileId, activeFloor } = draft;
+    for (const key of Object.keys(draft)) {
+      if (!["id", "name", "tiles", "roads", "scale", "currentTileId", "activeFloor"].includes(key))
+        throw new Error(`${path}.${key}: unsupported field`);
     }
-    const zone = build(emptyLayer("local"), { id, name, tiles, ...roads === undefined ? {} : { roads } });
+    if (!isMapId(id))
+      throw new Error(`${path}.id: expected a lowercase ID using letters, digits, hyphens or underscores (max 64)`);
+    if (typeof name !== "string" || !name.trim())
+      throw new Error(`${path}.name: expected a nonempty name`);
+    if (!Array.isArray(tiles) || !tiles.length || tiles.length > 40)
+      throw new Error(`${path}.tiles: expected 1\u201340 tiles`);
+    if (roads !== undefined && (!Array.isArray(roads) || roads.length > 100))
+      throw new Error(`${path}.roads: expected an array of at most 100 routes`);
+    if (scale !== undefined && scale !== "local")
+      throw new Error(`${path}.scale: expected local`);
+    if (currentTileId !== undefined && currentTileId !== null)
+      throw new Error(`${path}.currentTileId: inactive zones must not set a current tile`);
+    if (activeFloor !== undefined && activeFloor !== 0)
+      throw new Error(`${path}.activeFloor: omit it or use 0 for an inactive zone`);
+    if (ids.has(id))
+      throw new Error(`${path}.id: local zone ${id} is already charted; reuse it`);
+    ids.add(id);
+    for (const [i, tile] of tiles.entries()) {
+      if (tile?.status === "current")
+        throw new Error(`${path}.tiles[${i}].status: inactive zones must not set a current tile`);
+      if (Array.isArray(tile?.pins) && tile.pins.some((p) => p?.isPlayer || p?.is_player)) {
+        throw new Error(`${path}.tiles[${i}].pins: a charted local zone cannot place the player`);
+      }
+    }
+    const zone = build(emptyLayer("local"), { id, name, tiles, ...roads === undefined ? {} : { roads } }, path);
     const connected = new Set([zone.tiles[0].id]);
     const links = new Map;
     for (const { from, to } of zone.roads) {
@@ -1936,7 +1964,7 @@ function addChartedZones(atlas, raw, build) {
       for (const target of links.get(tile) ?? [])
         connected.add(target);
     if (connected.size !== zone.tiles.length)
-      throw new Error(`Local zone ${id} must connect all tiles with routes`);
+      throw new Error(`${path}.roads: local zone ${id} must connect all tiles with routes`);
     return {
       ...zone,
       currentTileId: null,
@@ -1979,7 +2007,7 @@ var MOVE_FIELDS = ["scale", "name", "pinId", "toTile", "presence"];
 var PRESENCE = ["confirmed", "last_known", "simulated"];
 var ANALYZE_MAP_FORMAT = `Read atlas.maps[scale]: .id is the active map; .tiles[].id identifies a tile; .tiles[].pins[] gives its occupants (id, name, isPlayer); .roads[] uses endpoint tile IDs. Use exact saved IDs/names, not display labels for tile IDs.
 Write mapPatch:{} for no map change. Only keys: movePins, local, region, world, localZones. On a significant arrival, localZones can add connected plans for relevant nearby sites: [{id,name,tiles,roads}], without a current tile or player pin. Omit if not needed. For a tile crossing use {"movePins":[{"scale":"local","name":"Kris Lyons","toTile":"stable_id"}]}. One move per saved pin per scale; pinId may replace or disambiguate name. toTile may be added in this patch. An optional presence (confirmed|last_known|simulated) updates the NPC's provenance; use the same destination to update provenance without moving. Never simulate the player. Never rebuild pins or move other scales by inference. Player moves set currentTileId, activeFloor and tile status automatically.
-Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id not in atlas.chartedZones starts a new map: give its name and at least one named tile. For a saved local zone, supply only its id and currentTileId (optionally the matching activeFloor). New IDs are lowercase underscore slugs (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
+Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id not in atlas.chartedZones starts a new map: give its name and at least one named tile. For a saved local zone, supply only its id and currentTileId (optionally the matching activeFloor). New IDs are lowercase slugs with hyphens or underscores (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
 Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${KINDS.join("|")}; status: ${STATUSES.join("|")}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). New schematic tiles and routes may carry basis:"charted". Pin: {id,name,x?,y?,note?,color?,isPlayer?,presence?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join("|")}. Reference only tiles on the resulting map. Omit unchanged geometry.`;
 function invalid(path, reason) {
   throw new Error(`${path}: ${reason}`);
@@ -2008,7 +2036,7 @@ function one(items, path) {
   return items[0];
 }
 function newId(value, path) {
-  return slugify(value, "") === value ? value : invalid(path, "expected a stable lowercase slug (max 64)");
+  return isMapId(value) ? value : invalid(path, "expected a stable lowercase slug with hyphens or underscores (max 64)");
 }
 function number(value, min, max, step, path) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max || step && value % step !== 0) {
@@ -2024,9 +2052,10 @@ function floor(value, scale, path) {
 }
 function newPin(raw, path) {
   const row = object(raw, ["id", "name", "x", "y", "note", "color", "isPlayer", "presence"], path);
+  const name = text(row.name, `${path}.name`);
   const pin = {
-    id: newId(text(row.id, `${path}.id`), `${path}.id`),
-    name: text(row.name, `${path}.name`),
+    id: newId("id" in row ? text(row.id, `${path}.id`) : slugify(name, "").replace(/_+$/, ""), `${path}.id`),
+    name,
     x: "x" in row ? number(row.x, 0, 1, 0, `${path}.x`) : 0.5,
     y: "y" in row ? number(row.y, 0, 1, 0, `${path}.y`) : 0.5
   };
@@ -2120,8 +2149,7 @@ function editTile(row, old, id, scale, i, path) {
 function roadKey(a, b) {
   return JSON.stringify(a < b ? [a, b] : [b, a]);
 }
-function editLayer(old, raw, scale, focus) {
-  const path = `mapPatch.${scale}`;
+function editLayer(old, raw, scale, focus, path = `mapPatch.${scale}`) {
   const patch = object(raw, ["id", "name", "currentTileId", "activeFloor", "tiles", "roads"], path);
   const id = "id" in patch ? text(patch.id, `${path}.id`) : old.id;
   const fresh = id !== old.id;
@@ -2184,8 +2212,17 @@ function editLayer(old, raw, scale, focus) {
       invalid(p, `duplicate road patch: ${from}, ${to}`);
     touchedRoads.add(key);
     const road = before ? { ...before } : { from, to, kind: scale === "local" ? "door" : "road" };
-    if ("kind" in row)
-      road.kind = choice(row.kind, ROADS, `${p}.kind`);
+    if ("kind" in row) {
+      const kind = text(row.kind, `${p}.kind`).trim();
+      const key = kind.toLowerCase();
+      const canonical = ROADS.find((value) => value === key);
+      const alias = key === "walk" || key === "walkway" ? "path" : key === "staff door" || key === "service door" ? "door" : undefined;
+      if (!canonical && !alias)
+        invalid(`${p}.kind`, `unknown route kind ${JSON.stringify(kind.slice(0, 64))}; expected ${ROADS.join("|")}`);
+      road.kind = canonical ?? alias;
+      if (alias && key !== "walk" && !road.label && !("label" in row))
+        road.label = kind;
+    }
     if ("basis" in row) {
       if (before && before.basis !== "charted")
         invalid(`${p}.basis`, "cannot reclassify a saved route");
@@ -2254,7 +2291,7 @@ function applyAnalyzeMap(previous, mapPatch) {
   const patch = object(mapPatch, [...SCALES, "movePins", "localZones"], "mapPatch");
   if (!Object.keys(patch).length)
     return previous;
-  const withZones = Object.hasOwn(patch, "localZones") ? addChartedZones(previous, patch.localZones, (base, raw) => editLayer(base, raw, "local", { statuses: new Map })) : previous;
+  const withZones = Object.hasOwn(patch, "localZones") ? addChartedZones(previous, patch.localZones, (base, raw, path) => editLayer(base, raw, "local", { statuses: new Map }, path)) : previous;
   let activated = chooseLocalZone(withZones, patch.local);
   const maps = { ...activated.maps };
   const makeFocus = () => ({ statuses: new Map });
@@ -2501,7 +2538,10 @@ Map geometry rules (REQUIRED for readable maps):
 - Pack areas that are established to touch so they share exact edges (e.g. A.x + A.w === B.x). Keep distant or unlinked hubs distinct. Where coordinates are not established, use schematic placement without asserting exact distances or directions in text.
 - Every new tile needs id, name, kind, status, x, y, w, h, sizeLabel (e.g. "15 m", "2 km", "400 km"), summary, features, color (muted hex on region/world), and pins (player pin with isPlayer:true on the current tile where placed, never on inactive plans, plus supported NPC pins). Unknown or hidden details must not be disclosed as fact.
 
-Map provenance: new schematic tiles and routes use basis:"charted" (stays fixed once saved, not proof of exploration); keep unvisited interiors unexplored. localZones is an optional array of complete inactive local layer plans: {id,name,tiles,roads}, stable slug IDs, connected routes, no currentTileId or player pin. Max 20 total, target 1\u20133 relevant additional sites. For a large cast use region/world pins for supported broad whereabouts; do not copy everyone into the active local scene.
+Map provenance: new schematic tiles and routes use basis:"charted" (stays fixed once saved, not proof of exploration); keep unvisited interiors unexplored. Use lowercase IDs of up to 64 characters: letters, digits, single hyphens or underscores. Match route endpoints to the exact tile IDs. A pin needs id and name; NPC presence is confirmed, last_known, or simulated. Use only road, path, door, stairs, transit, sea_route for kind; write details like "Staff door" in label instead of kind.
+Optional mapPatch.localZones contains complete inactive local plans. Provide only id, name, tiles and roads; no player pin, current status, scale, currentTileId or activeFloor. Up to 40 tiles and 100 routes per plan. Connect every tile. Max 20 plans total, target 1\u20133 relevant additional sites. Example:
+{"localZones":[{"id":"home-building","name":"Home Building","tiles":[{"id":"entry","name":"Entry","kind":"room","status":"unexplored","x":0,"y":0,"w":15,"h":10,"floor":0},{"id":"landing","name":"Landing","kind":"hallway","status":"unexplored","x":0,"y":0,"w":15,"h":10,"floor":1}],"roads":[{"from":"entry","to":"landing","kind":"stairs","basis":"charted"}]}]}
+For a large cast use region/world pins for supported broad whereabouts; do not copy everyone into the active local scene.
 
 Current saved state (reference only):
 ${renderStateForPrompt(state) || "(no existing state)"}

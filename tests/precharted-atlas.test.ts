@@ -24,6 +24,36 @@ test('Rebuild can return a stable, browsable building before anyone visits it', 
   expect(building?.roads).toMatchObject([{from:'lobby',to:'hall',basis:'charted'}])
 })
 
+test('Rebuild accepts a hyphenated local plan with named pins and unambiguous route aliases', () => {
+  const atlas = emptyAtlasState('fixture')
+  const plan = {id:'studio-interior',name:'Studio Interior',scale:'local',currentTileId:null,activeFloor:0,
+    tiles:[{...room,id:'studio-front'},{...hall,id:'studio-hall',floor:0},
+      {...room,id:'studio-tech',x:25,pins:[{name:'Caretaker',presence:'simulated'}]}],
+    roads:[{from:'studio-front',to:'studio-hall',kind:'walk',basis:'charted'},
+      {from:'studio-hall',to:'studio-tech',kind:'staff door',basis:'charted'}]}
+  const parsed = extractUnifiedDelta(JSON.stringify({statePatch:{},mapPatch:{localZones:[plan]}}))
+  const result = applyMapDelta(atlas, parsed.mapPatch)
+  const [zone] = result.chartedZones ?? []
+  expect(zone.id).toBe('studio-interior')
+  expect(zone.currentTileId).toBeNull()
+  expect(zone.tiles[2].pins).toMatchObject([{id:'caretaker',name:'Caretaker',presence:'simulated'}])
+  expect(zone.roads).toMatchObject([{from:'studio-front',to:'studio-hall',kind:'path',basis:'charted'},
+    {from:'studio-hall',to:'studio-tech',kind:'door',label:'staff door',basis:'charted'}])
+  const entered = finishAnalyze(JSON.stringify({statePatch:{},mapPatch:{local:{id:zone.id,currentTileId:'studio-front'}}}), result, state)
+  expect(entered.map.maps.local.currentTileId).toBe('studio-front')
+})
+
+test('local plan errors identify the field and never permit a player focus or an unrecognized route', () => {
+  const atlas = emptyAtlasState('fixture')
+  const apply = (plan: unknown) => applyMapDelta(atlas, {localZones:[plan]})
+  expect(() => apply({...home,scale:'world'})).toThrow(/localZones\[0\].*\.scale.*local/)
+  expect(() => apply({...home,currentTileId:'lobby'})).toThrow(/localZones\[0\].*\.currentTileId/)
+  expect(() => apply({...home,description:'extra'})).toThrow(/localZones\[0\].*\.description/)
+  expect(() => apply({...home,roads:[{from:'lobby',to:'hall',kind:'teleport'}]})).toThrow(/localZones\[0\].*roads\[0\]\.kind.*teleport/)
+  expect(() => apply({...home,roads:[{from:'lobby',to:'missing',kind:'walk'}]})).toThrow(/localZones\[0\].*roads\[0\].*missing/)
+  expect(atlas.chartedZones).toBeUndefined()
+})
+
 test('Analyze reopens the saved building at the same coordinates and keeps the place it left', () => {
   const atlas = applyMapDelta(emptyAtlasState('fixture'), {local:{id:'street',name:'Street',tiles:[{...room,id:'curb',name:'Curb',status:'current',pins:[{id:'kris',name:'Kris',isPlayer:true}]}]},localZones:[home]})
   const prior = atlas.chartedZones?.[0] as MapLayer

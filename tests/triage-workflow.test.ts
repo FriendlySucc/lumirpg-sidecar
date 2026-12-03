@@ -79,6 +79,24 @@ test('Rebuild saves ahead-of-play maps, reload restores them, and both Analyze a
   expect(JSON.parse(restored.requests[0].messages[1].content).atlas.chartedZones[0].id).toBe('apartment_building')
 })
 
+test('Rebuild commits the compatible zone but leaves the checkpoint intact if a later plan is invalid', async()=>{
+  const h = await harness([...old],{})
+  const zone = {id:'market-studio',name:'Market Studio',scale:'local',currentTileId:null,activeFloor:0,
+    tiles:[{id:'market-front',name:'Front'},{id:'market-room',name:'Workroom',pins:[{name:'Custodian',presence:'simulated'}]}],
+    roads:[{from:'market-front',to:'market-room',kind:'staff door'}]}
+  h.result.next = {statePatch:{world:{fields:{time:'Evening'}}},mapPatch:{localZones:[zone]}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const checkpoint = structuredClone(h.files.get(jsonKey))
+  expect(checkpoint.state.chartedZones[0].roads[0]).toMatchObject({kind:'door',label:'staff door'})
+  expect(checkpoint.state.chartedZones[0].tiles[1].pins[0]).toMatchObject({id:'custodian',presence:'simulated'})
+  h.result.next = {statePatch:{world:{fields:{time:'Morning'}}},mapPatch:{localZones:[{...zone,roads:[{from:'market-front',to:'missing',kind:'walk'}]}]}}
+  const failed = await h.run('rebuild')
+  expect(failed.status).toBe('error')
+  expect(failed.message).toContain('mapPatch.localZones[0].roads[0] (missing)')
+  expect(h.files.get(jsonKey)).toEqual(checkpoint)
+  expect(h.writes.filter(key => key === jsonKey)).toHaveLength(1)
+})
+
 test('Rebuild, Analyze and swipe replay share structured inventory without writing the transcript', async()=>{
   const rows = [...old]
   const h = await harness(rows,{})

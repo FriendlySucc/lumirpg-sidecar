@@ -58,6 +58,14 @@ export function slugify(raw: string, fallback = 'tile'): string {
   return cleaned || fallback
 }
 
+export function isMapId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 64 && /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/.test(value)
+}
+
+function normalizedMapId(value: string, fallback = ''): string {
+  return isMapId(value) ? value : slugify(value, fallback)
+}
+
 export function cleanText(value: unknown, maxLen = 280): string {
   if (typeof value !== 'string') return ''
   return value
@@ -349,7 +357,7 @@ function normalizePin(raw: unknown, tileW: number, tileH: number, index: number)
   }
 
   return {
-    id: slugify(cleanText(row.id, 64) || name, `pin_${index}`),
+    id: normalizedMapId(cleanText(row.id, 64) || name, `pin_${index}`),
     name,
     x: clamp(nx, 0.14, 0.86),
     y: clamp(ny, 0.22, 0.84),
@@ -468,7 +476,7 @@ export function sanitizeLayer(
     const name = cleanText(row.name, 90)
     if (!name) continue
 
-    let id = slugify(cleanText(row.id, 64) || name, `${scale}_tile_${i}`)
+    let id = normalizedMapId(cleanText(row.id, 64) || name, `${scale}_tile_${i}`)
     while (seenIds.has(id)) id = `${id}_${i}`
     seenIds.add(id)
 
@@ -498,7 +506,7 @@ export function sanitizeLayer(
       ? Array.from(
           new Set(
             row.connections
-              .map((c) => slugify(cleanText(c, 64), ''))
+              .map((c) => normalizedMapId(cleanText(c, 64)))
               .filter((c) => c && c !== id),
           ),
         ).slice(0, 12)
@@ -542,8 +550,8 @@ export function sanitizeLayer(
   for (const item of rawRoads) {
     if (!item || typeof item !== 'object') continue
     const r = item as Record<string, unknown>
-    const from = slugify(cleanText(r.from, 64), '')
-    const to = slugify(cleanText(r.to, 64), '')
+    const from = normalizedMapId(cleanText(r.from, 64))
+    const to = normalizedMapId(cleanText(r.to, 64))
     if (!from || !to || from === to || !tileIdSet.has(from) || !tileIdSet.has(to)) continue
     const key = from < to ? `${from}::${to}` : `${to}::${from}`
     const kindRaw = cleanText(r.kind, 24).toLowerCase() as Road['kind']
@@ -569,7 +577,7 @@ export function sanitizeLayer(
     }
   }
 
-  const rawCurrent = slugify(cleanText(obj.currentTileId ?? obj.current_tile_id, 64), '')
+  const rawCurrent = normalizedMapId(cleanText(obj.currentTileId ?? obj.current_tile_id, 64))
   const currentTileId = tileIdSet.has(rawCurrent)
     ? rawCurrent
     : repairedTiles.find((t) => t.status === 'current')?.id ?? null
@@ -580,7 +588,7 @@ export function sanitizeLayer(
     : 0
 
   return {
-    id: slugify(cleanText(obj.id, 64) || `${scale}_map`, `${scale}_map`),
+    id: normalizedMapId(cleanText(obj.id, 64), `${scale}_map`),
     name: cleanText(obj.name, 80) || (scale === 'local' ? 'Local' : scale === 'region' ? 'Region' : 'World'),
     scale,
     currentTileId,
