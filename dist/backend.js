@@ -3220,7 +3220,7 @@ async function loadChatRecord(rt) {
   rt.record = fresh;
   return fresh;
 }
-async function saveChatRecord(rt, record) {
+async function saveChatRecord(rt, record, publish = true) {
   const { internalState, previousTurn, ...rest } = record;
   const disk = {
     ...rest,
@@ -3232,7 +3232,9 @@ async function saveChatRecord(rt, record) {
     userId: rt.userId,
     indent: 0
   });
-  rt.record = record;
+  if (publish)
+    rt.record = record;
+  return disk;
 }
 async function listConnections(userId) {
   if (!spindle.permissions.has("generation"))
@@ -3342,7 +3344,7 @@ function replacementBase(record, sources) {
   if (!record.state.stale && base && target?.role === "assistant" && target.id === base.targetId && target.id === record.state.analyzedMessageId && turnInputHash(sources) === base.inputHash)
     return base;
 }
-async function readStoryBackground(chatId, userId, characterId, attachedBookIds, cancelled = () => false) {
+async function readStoryBackground(chatId, userId, characterId, attachedBookIds, cancelled = () => false, historical = false) {
   const parts = [];
   const attachedIds = new Set(Array.isArray(attachedBookIds) ? attachedBookIds.filter((id) => typeof id === "string" && id.length > 0) : []);
   const attached = [];
@@ -3472,7 +3474,7 @@ ${pLines.join(`
       const loreLines = [];
       let budget = 6000;
       const seenEntryIds = new Set(bookEntryIds);
-      if (!cancelled() && typeof spindle.world_books.getActivated === "function" && typeof spindle.world_books.entries?.get === "function") {
+      if (!historical && !cancelled() && typeof spindle.world_books.getActivated === "function" && typeof spindle.world_books.entries?.get === "function") {
         const activated = await spindle.world_books.getActivated(chatId, userId);
         let lookupsLeft = 12;
         for (const item of Array.isArray(activated) ? activated : []) {
@@ -3593,6 +3595,23 @@ function extractResponseContent(result) {
   }
   return "";
 }
+function decodeRebuild(content, baseMap, seedState) {
+  const parsed = extractUnifiedDelta(content);
+  const { inv, ...rest } = parsed.statePatch;
+  let nextInternalState = applyStateDelta(seedState, rest);
+  if (inv !== undefined) {
+    if (inv && typeof inv === "object" && !Array.isArray(inv) && !Object.keys(inv).some((key) => ["fields", "ops", "operations"].includes(key))) {
+      nextInternalState = applyAnalyzeState(nextInternalState, { inv });
+    } else {
+      const before = nextInternalState.sections.inv;
+      nextInternalState = applyStateDelta(nextInternalState, { inv });
+      const after = nextInternalState.sections.inv;
+      if (after && after !== before)
+        validateInventorySection(after, false);
+    }
+  }
+  return { state: nextInternalState, map: applyMapDelta(baseMap, parsed.mapPatch) };
+}
 async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction) {
   const myEpoch = rt.epoch;
   let controller = null;
@@ -3686,8 +3705,16 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
       if (!lastAssistant || !sameSourceRevision(latestSource, lastAssistant))
         return;
     }
-    const replacement = !editing && !heavy ? replacementBase(record, sources) : undefined;
-    if (replacement && record.sourceRevision && !sameSourceRevision(record.sourceRevision, latestSource))
+    let replacement = !editing && !heavy ? replacementBase(record, sources) : undefined;
+    const needsSwipeRecovery = Boolean(!editing && !heavy && !record.previousTurn && record.sourceRevision && latestSource.id === record.state.analyzedMessageId && !sameSourceRevision(record.sourceRevision, latestSource) && (trigger === "manual" || record.sourceRevision.swipe_id !== latestSource.swipe_id || expected?.replacement || expected?.source));
+    if (needsSwipeRecovery && !fullRead) {
+      history = await readRecentMessages(rt.chatId, true, latestSource.id);
+      if (!history.latestSource || !sameSourceRevision(latestSource, history.latestSource))
+        return;
+      fullRead = true;
+    }
+    const recoverySource = needsSwipeRecovery ? history.sources : undefined;
+    if ((replacement || needsSwipeRecovery) && record.sourceRevision && !sameSourceRevision(record.sourceRevision, latestSource))
       fallbackState = pendingSwipeState(record);
     if (trigger === "auto" && expected?.generationId && record.processedGenerationId === expected.generationId)
       return;
@@ -3700,15 +3727,15 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
       return;
     }
     const start = heavy ? 0 : turnStart(sources);
-    if (!editing && !heavy && !replacement) {
+    if (!editing && !heavy && !replacement && !needsSwipeRecovery) {
       const prior = sources[start - 1];
       if (!prior || prior.id !== record.state.analyzedMessageId || record.sourceRevision && !sameSourceRevision(record.sourceRevision, prior)) {
         await markStale(rt, "There are unprocessed or changed replies between this turn and the saved Atlas. Use Rebuild to include them; your last Atlas is kept.", origin);
         return;
       }
     }
-    const messages = promptMessages(sources.slice(start));
-    const baseMap = mode === "rebuild" ? emptyAtlasState(rt.chatId) : replacement?.state ?? record.state;
+    const messages = promptMessages((recoverySource ?? sources).slice(recoverySource ? turnStart(recoverySource) : start));
+    let baseMap = mode === "rebuild" ? emptyAtlasState(rt.chatId) : replacement?.state ?? record.state;
     let seedState = mode === "rebuild" ? undefined : replacement?.internalState ?? record.internalState;
     if (!seedState) {
       try {
@@ -3725,9 +3752,9 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
     const background = heavy ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined, chatMeta.metadata?.chat_world_book_ids, () => myEpoch !== rt.epoch || !expected && Boolean(rt.generation)) : null;
     if (myEpoch !== rt.epoch || !expected && rt.generation)
       return;
-    const update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy ? null : prepareAnalyze(messages, baseMap, seedState);
+    let update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy || recoverySource ? null : prepareAnalyze(messages, baseMap, seedState);
     const name = background?.personaName || [...messages].reverse().find((m) => m.role === "user" && m.name)?.name;
-    const userPrompt = update?.prompt ?? buildRebuildPrompt(messages, baseMap, seedState, name, background?.context);
+    let userPrompt = recoverySource ? "" : update?.prompt ?? buildRebuildPrompt(messages, baseMap, seedState, name, background?.context);
     const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ""}${background?.boundCount ? ` + ${background.boundCount} character-bound lorebook entries` : ""}${background?.attachedIncomplete ? " (some attached lore missing)" : ""}${background?.boundIncomplete ? " (some character-bound lore missing)" : ""}`;
     controller = new AbortController;
     rt.controller = controller;
@@ -3750,67 +3777,114 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
     runId = (spindle.host.capabilities["uuid-v1"] ?? 0) >= 1 ? await spindle.uuid.v7() : `run_${Date.now()}`;
     spindle.log.info(`LumiAtlas: starting ${heavy ? "seed/rebuild" : "turn diff"} (${runId}) on chat ${rt.chatId} via ${chosen.name} (${chosen.model})`);
     emitStatus(rt.userId, rt.chatId, "updating", editing ? `Applying your Atlas instruction with ${chosen.name}\u2026` : heavy ? `Building the Atlas from ${messages.length} story messages${loreStatus} with ${chosen.name}\u2026` : `Checking the newest turn with ${chosen.name}\u2026`, fallbackState, effectiveConfig, origin, replacement?.archives ?? record.archives);
-    const effectiveModel = chosen.model.trim();
-    const genParams = { temperature: 0.2, max_tokens: editing ? 8192 : 16384 };
-    if (effectiveModel)
-      genParams.model = effectiveModel;
-    const genRequest = {
-      type: "raw",
-      connection_id: chosen.id,
-      ...chosen.provider ? { provider: chosen.provider } : {},
-      ...effectiveModel ? { model: effectiveModel } : {},
-      userId: rt.userId,
-      messages: [
-        { role: "system", content: editing ? EDIT_SYSTEM_PROMPT : heavy ? REBUILD_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT },
-        { role: "user", content: userPrompt }
-      ],
-      parameters: genParams,
-      reasoning: effectiveConfig.reasoningMode === "off" ? { source: "off" } : { source: "inherit" },
-      signal: controller.signal
-    };
-    let content = "";
-    if (typeof spindle.generate.rawStream === "function") {
-      let reasoningAcc = "";
-      let contentAcc = "";
-      let lastEmit = 0;
-      let completed = false;
-      emitStream(rt.userId, rt.chatId, "thinking", "", 0, "", origin);
-      for await (const chunk of spindle.generate.rawStream(genRequest)) {
-        if (controller.signal.aborted || myEpoch !== rt.epoch)
-          return;
-        armIdleTimer();
-        if (chunk.type === "reasoning") {
-          reasoningAcc += chunk.token;
-        } else if (chunk.type === "token") {
-          contentAcc += chunk.token;
-        } else if (chunk.type === "done") {
-          checkCompletion(chunk.finish_reason);
-          completed = true;
-          content = chunk.content || contentAcc;
-          if (chunk.reasoning && !reasoningAcc)
-            reasoningAcc = chunk.reasoning;
-          emitStream(rt.userId, rt.chatId, "writing", reasoningAcc, content.length, content, origin);
-          break;
+    const generate = async (profile, systemPrompt, prompt, maxTokens) => {
+      const effectiveModel = profile.model.trim();
+      const genParams = { temperature: 0.2, max_tokens: maxTokens };
+      if (effectiveModel)
+        genParams.model = effectiveModel;
+      const genRequest = {
+        type: "raw",
+        connection_id: profile.id,
+        ...profile.provider ? { provider: profile.provider } : {},
+        ...effectiveModel ? { model: effectiveModel } : {},
+        userId: rt.userId,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: prompt }
+        ],
+        parameters: genParams,
+        reasoning: effectiveConfig.reasoningMode === "off" ? { source: "off" } : { source: "inherit" },
+        signal: activeController.signal
+      };
+      let content = "";
+      if (typeof spindle.generate.rawStream === "function") {
+        let reasoningAcc = "";
+        let contentAcc = "";
+        let lastEmit = 0;
+        let completed = false;
+        emitStream(rt.userId, rt.chatId, "thinking", "", 0, "", origin);
+        for await (const chunk of spindle.generate.rawStream(genRequest)) {
+          if (activeController.signal.aborted || myEpoch !== rt.epoch)
+            throw new DOMException("Analysis cancelled", "AbortError");
+          armIdleTimer();
+          if (chunk.type === "reasoning") {
+            reasoningAcc += chunk.token;
+          } else if (chunk.type === "token") {
+            contentAcc += chunk.token;
+          } else if (chunk.type === "done") {
+            checkCompletion(chunk.finish_reason);
+            completed = true;
+            content = chunk.content || contentAcc;
+            if (chunk.reasoning && !reasoningAcc)
+              reasoningAcc = chunk.reasoning;
+            emitStream(rt.userId, rt.chatId, "writing", reasoningAcc, content.length, content, origin);
+            break;
+          }
+          const now = Date.now();
+          if (now - lastEmit >= STREAM_THROTTLE_MS) {
+            lastEmit = now;
+            emitStream(rt.userId, rt.chatId, contentAcc.length > 0 ? "writing" : "thinking", reasoningAcc, contentAcc.length, contentAcc, origin);
+          }
         }
-        const now = Date.now();
-        if (now - lastEmit >= STREAM_THROTTLE_MS) {
-          lastEmit = now;
-          emitStream(rt.userId, rt.chatId, contentAcc.length > 0 ? "writing" : "thinking", reasoningAcc, contentAcc.length, contentAcc, origin);
-        }
+        if (!completed)
+          throw new Error("Sidecar stream ended before completion. Previous Atlas kept.");
+      } else {
+        const rawResult = await spindle.generate.raw(genRequest);
+        if (activeController.signal.aborted || myEpoch !== rt.epoch)
+          throw new DOMException("Analysis cancelled", "AbortError");
+        content = extractResponseContent(rawResult);
       }
-      if (!completed)
-        throw new Error("Sidecar stream ended before completion. Previous Atlas kept.");
-    } else {
-      const rawResult = await spindle.generate.raw(genRequest);
-      if (controller.signal.aborted || myEpoch !== rt.epoch)
+      if (!content.trim())
+        throw new Error(`${profile.name} returned an empty response.`);
+      return content;
+    };
+    if (recoverySource) {
+      const prior = recoverySource.slice(0, turnStart(recoverySource));
+      const prefixHash = createHash2("sha256").update(JSON.stringify(recoverySource.slice(0, -1))).digest("hex");
+      const cached = rt.swipeRecovery;
+      if (cached?.targetId === latestSource.id && cached.prefixHash === prefixHash) {
+        replacement = cached.base;
+      } else {
+        const base = emptyAtlasState(rt.chatId);
+        const priorMessages = promptMessages(prior);
+        let rebuilt = { state: blankInternalState(), map: base };
+        if (priorMessages.length) {
+          const profile = userConfig.rebuildConnectionId ? connections.find((c) => c.id === userConfig.rebuildConnectionId) : chosen;
+          if (!profile)
+            throw new Error("Selected Rebuild connection is unavailable for one-time swipe recovery. Pick another in Settings, then retry Analyze.");
+          emitStatus(rt.userId, rt.chatId, "updating", "Restoring the checkpoint before this reply (one time)\u2026", fallbackState, effectiveConfig, origin);
+          const bg = await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined, chatMeta.metadata?.chat_world_book_ids, () => activeController.signal.aborted || myEpoch !== rt.epoch, true);
+          if (activeController.signal.aborted || myEpoch !== rt.epoch)
+            return;
+          const input = buildRebuildPrompt(priorMessages, base, rebuilt.state, bg.personaName, bg.context);
+          rebuilt = decodeRebuild(await generate(profile, REBUILD_SYSTEM_PROMPT, input, 16384), base, rebuilt.state);
+        }
+        if (activeController.signal.aborted || myEpoch !== rt.epoch)
+          return;
+        replacement = {
+          targetId: latestSource.id,
+          inputHash: turnInputHash(recoverySource),
+          state: { ...rebuilt.map, analyzedMessageId: prior.at(-1)?.id ?? null },
+          archives: { local: [], region: [], world: [] },
+          internalState: rebuilt.state
+        };
+      }
+      const selected = await readRecentMessages(rt.chatId, true, latestSource.id);
+      if (selected.latestSource?.id === latestSource.id && sameStoryInput(recoverySource.slice(0, -1), selected.sources.slice(0, -1))) {
+        rt.swipeRecovery = { targetId: latestSource.id, prefixHash, base: replacement };
+      }
+      if (!sameStoryInput(recoverySource, selected.sources)) {
+        emitStatus(rt.userId, rt.chatId, "idle", "The chat changed during swipe recovery. Nothing saved; select the reply and Analyze again.", fallbackState, effectiveConfig, origin);
         return;
-      content = extractResponseContent(rawResult);
+      }
+      baseMap = replacement.state;
+      seedState = replacement.internalState;
+      update = prepareAnalyze(messages, baseMap, seedState);
+      userPrompt = update.prompt;
     }
-    if (controller.signal.aborted || myEpoch !== rt.epoch)
+    const content = await generate(chosen, editing ? EDIT_SYSTEM_PROMPT : heavy ? REBUILD_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT, userPrompt, editing ? 8192 : 16384);
+    if (activeController.signal.aborted || myEpoch !== rt.epoch)
       return;
-    if (!content.trim()) {
-      throw new Error(`${chosen.name} returned an empty response.`);
-    }
     let nextInternalState;
     let patchedAtlas;
     let noStoryChanges = false;
@@ -3820,21 +3894,9 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
       patchedAtlas = next.map;
       noStoryChanges = next.noStoryChanges;
     } else {
-      const parsed = extractUnifiedDelta(content);
-      const { inv, ...rest } = parsed.statePatch;
-      nextInternalState = applyStateDelta(seedState, rest);
-      if (inv !== undefined) {
-        if (inv && typeof inv === "object" && !Array.isArray(inv) && !Object.keys(inv).some((key) => ["fields", "ops", "operations"].includes(key))) {
-          nextInternalState = applyAnalyzeState(nextInternalState, { inv });
-        } else {
-          const before = nextInternalState.sections.inv;
-          nextInternalState = applyStateDelta(nextInternalState, { inv });
-          const after = nextInternalState.sections.inv;
-          if (after && after !== before)
-            validateInventorySection(after, false);
-        }
-      }
-      patchedAtlas = applyMapDelta(baseMap, parsed.mapPatch);
+      const next = decodeRebuild(content, baseMap, seedState);
+      nextInternalState = next.state;
+      patchedAtlas = next.map;
     }
     const nextState = {
       ...patchedAtlas,
@@ -3866,12 +3928,14 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
     if (!heavy && latest.tailMayBePartial && turnStart(latest.sources) === 0)
       latest = await readRecentMessages(rt.chatId, true, editing ? undefined : latestSource.id);
     const verifyStart = heavy ? 0 : Math.max(0, turnStart(latest.sources) - 1);
-    if (!sameStoryInput(sources.slice(Math.max(0, start - 1)), latest.sources.slice(verifyStart))) {
+    if (recoverySource ? !sameStoryInput(recoverySource, latest.sources) : !sameStoryInput(sources.slice(Math.max(0, start - 1)), latest.sources.slice(verifyStart))) {
       if (editing)
         throw new Error("The chat changed during the Atlas edit. No edit was saved; check the latest turn and try again.");
       const reason = "The transcript changed during simulation. Previous Atlas kept; use Rebuild to reconcile.";
-      if (!heavy && latest.latestSource?.id === latestSource.id && (replacement || rt.swipeSelection && sameSourceRevision(rt.swipeSelection, latest.latestSource)) && sameStoryInput(sources.slice(Math.max(0, start - 1), -1), latest.sources.slice(verifyStart, -1))) {
-        emitStatus(rt.userId, rt.chatId, "idle", "A newer swipe replaced this proposal. No changes saved.", record.previousTurn ? pendingSwipeState(record) : record.state, effectiveConfig, origin);
+      const selected = latest.latestSource;
+      if (selected?.id === latestSource.id && (replacement || rt.swipeSelection && sameSourceRevision(rt.swipeSelection, selected)) && (recoverySource ? sameStoryInput(recoverySource.slice(0, -1), latest.sources.slice(0, -1)) : sameStoryInput(sources.slice(heavy ? 0 : Math.max(0, start - 1), -1), latest.sources.slice(verifyStart, -1)))) {
+        const view = !record.state.stale && record.sourceRevision?.id === latestSource.id && !sameSourceRevision(record.sourceRevision, selected) ? pendingSwipeState(record) : fallbackState;
+        emitStatus(rt.userId, rt.chatId, "idle", "A newer swipe replaced this proposal. No changes saved.", view, effectiveConfig, origin);
         return;
       }
       if (record.state.analyzedMessageId)
@@ -3909,8 +3973,55 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
       if (controller.signal.aborted || myEpoch !== rt.epoch)
         return;
     }
+    let rollback;
+    if (recoverySource) {
+      encodeStoredState(nextInternalState);
+      const current = await readDiskChat(chatRecordPath(rt.chatId), rt.userId);
+      const original = current ?? await readDiskChat(`${STORAGE_ROOT}/chats/${rt.chatId}.json`, rt.userId);
+      if (!original || !original.sourceRevision || !record.sourceRevision || !sameSourceRevision(record.sourceRevision, original.sourceRevision) || JSON.stringify(original.state) !== JSON.stringify(record.state)) {
+        throw new Error("Saved Atlas changed during swipe recovery. Reload before retrying Analyze.");
+      }
+      const encoded = JSON.stringify(original);
+      const fingerprint = createHash2("sha256").update(encoded).digest("hex");
+      const path = `lumi-atlas-v2/swipe-backups/${rt.chatId}-${fingerprint}.json`;
+      await spindle.userStorage.setJson(path, original, { userId: rt.userId, indent: 0 });
+      const copied = await spindle.userStorage.getJson(path, { userId: rt.userId });
+      if (JSON.stringify(copied) !== encoded || JSON.stringify(await readDiskChat(chatRecordPath(rt.chatId), rt.userId)) !== JSON.stringify(current)) {
+        throw new Error("Could not verify the swipe recovery backup. Previous Atlas kept; reload before retrying Analyze.");
+      }
+      const afterBackup = await readRecentMessages(rt.chatId, true, latestSource.id);
+      if (controller.signal.aborted || myEpoch !== rt.epoch)
+        return;
+      if (!sameStoryInput(recoverySource, afterBackup.sources)) {
+        emitStatus(rt.userId, rt.chatId, "idle", "The chat changed during swipe recovery. Previous Atlas kept.", fallbackState, effectiveConfig, origin);
+        return;
+      }
+      rollback = { current };
+    }
     try {
-      await saveChatRecord(rt, nextRecord);
+      const written = await saveChatRecord(rt, nextRecord, !rollback);
+      if (rollback && recoverySource) {
+        const path = chatRecordPath(rt.chatId);
+        let selection;
+        try {
+          selection = await readRecentMessages(rt.chatId, true, latestSource.id);
+        } catch {}
+        if (!selection || !sameStoryInput(recoverySource, selection.sources) || controller.signal.aborted || myEpoch !== rt.epoch) {
+          const onDisk = await readDiskChat(path, rt.userId);
+          if (JSON.stringify(onDisk) !== JSON.stringify(written))
+            throw new Error("Saved Atlas changed during swipe rollback.");
+          if (rollback.current)
+            await spindle.userStorage.setJson(path, rollback.current, { userId: rt.userId, indent: 0 });
+          else
+            await spindle.userStorage.delete(path, rt.userId);
+          if (!selection)
+            throw new Error("Could not confirm the selected reply. Previous Atlas restored.");
+          emitStatus(rt.userId, rt.chatId, "idle", "The selected reply changed while saving. Previous Atlas kept; use Analyze to retry.", fallbackState, effectiveConfig, origin);
+          return;
+        }
+        rt.record = nextRecord;
+      }
+      rt.swipeRecovery = undefined;
     } catch {
       rt.record = recovery ? undefined : { ...record, state: { ...record.state, stale: true, staleReason: "Simulation save could not be confirmed." } };
       throw new Error("Simulation save could not be confirmed. Refresh before retrying.");
@@ -4051,7 +4162,7 @@ function registerSimulationInterceptor() {
           return messages;
         snapshot = base.internalState;
         atlas = base.state;
-      } else if (record.sourceRevision && record.previousTurn && spindle.permissions.has("chat_mutation")) {
+      } else if (record.sourceRevision && spindle.permissions.has("chat_mutation")) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id);
         if (!active.latestSource || !sameSourceRevision(record.sourceRevision, active.latestSource))
           return messages;
@@ -4131,19 +4242,21 @@ async function reconcileHistoryEvent(rt, eventName, payload) {
   }
   if (analyzedIdx >= 0) {
     if (record.sourceRevision && !sameSourceRevision(record.sourceRevision, sources[analyzedIdx])) {
-      if (eventName === "MESSAGE_EDITED" && msgId === analyzedId && rt.swipeSelection && sameSourceRevision(rt.swipeSelection, sources[analyzedIdx]) && replacementBase(record, sources))
-        return;
-      if (eventName === "MESSAGE_SWIPED" && analyzedIdx === sources.length - 1 && msgId === analyzedId && replacementBase(record, sources)) {
-        const target = sources[analyzedIdx];
-        const action = payload.action;
-        const replacing = rt.generation && isReplacementGeneration(rt.generation.start.generationType);
-        if (!replacing && action !== "updated" && prepareMessageText(target.content) && record.config.enabled && record.config.autoUpdate) {
-          const pending = pendingSwipeState(record);
-          emitStatus(rt.userId, rt.chatId, "idle", pending.staleReason, pending, undefined, eventOrigin(payload));
+      const exactLatest = analyzedIdx === sources.length - 1 && msgId === analyzedId && !record.state.stale;
+      const target = sources[analyzedIdx];
+      const replacing = rt.generation && isReplacementGeneration(rt.generation.start.generationType);
+      const action = payload.action;
+      const swipeChange = eventName !== "MESSAGE_EDITED" || target.swipe_id !== record.sourceRevision.swipe_id || replacing && rt.generation?.start.targetMessageId === analyzedId || rt.swipeSelection && sameSourceRevision(rt.swipeSelection, target);
+      const recoverable = exactLatest && swipeChange && (!record.previousTurn || replacementBase(record, sources));
+      if (recoverable) {
+        if (!record.config.enabled)
+          return;
+        const pending = pendingSwipeState(record);
+        const ready = Boolean(prepareMessageText(target.content));
+        emitStatus(rt.userId, rt.chatId, "idle", replacing || !ready ? "Waiting for the replacement reply\u2026" : pending.staleReason, pending, undefined, eventOrigin(payload));
+        const replayNow = eventName !== "MESSAGE_SWIPED" || action !== "updated" && action !== "added";
+        if (ready && !replacing && replayNow && record.config.autoUpdate) {
           await runAnalysis(rt, "update", "auto", eventOrigin(payload), { messageId: target.id, source: target });
-        } else if (record.config.enabled) {
-          const pending = pendingSwipeState(record);
-          emitStatus(rt.userId, rt.chatId, "idle", replacing ? "Waiting for the replacement reply\u2026" : pending.staleReason, pending, undefined, eventOrigin(payload));
         }
         return;
       }
@@ -4152,7 +4265,7 @@ async function reconcileHistoryEvent(rt, eventName, payload) {
       return;
     }
     if (msgId && msgId === analyzedId) {
-      if (eventName === "MESSAGE_SWIPED" && payload.action === "navigated" && record.previousTurn && !record.state.stale) {
+      if (eventName === "MESSAGE_SWIPED" && payload.action === "navigated" && !record.state.stale) {
         emitStatus(rt.userId, rt.chatId, "ready", "Selected reply matches the saved Atlas.", record.state, undefined, eventOrigin(payload), record.archives, record.internalState);
       }
       return;
@@ -4235,7 +4348,7 @@ spindle.onFrontendMessage(async (payload, userId, frontendSessionId) => {
         reasoningMode: userConfig.reasoningMode ?? "inherit"
       };
       let viewState = record.state;
-      if (!loadError && !record.state.stale && record.previousTurn && record.sourceRevision && spindle.permissions.has("chat_mutation")) {
+      if (!loadError && !record.state.stale && record.sourceRevision && spindle.permissions.has("chat_mutation")) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id);
         if (active.latestSource && !sameSourceRevision(record.sourceRevision, active.latestSource))
           viewState = pendingSwipeState(record);

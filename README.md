@@ -6,7 +6,7 @@ focus on prose while a separately chosen model maintains continuity.
 
 ## How it works
 
-**Swipes and regenerations:** After an incremental Analyze commits a new reply, Atlas keeps one checkpoint from before that reply, including maps and archives. Alternatives for the newest reply reuse that same checkpoint and do not advance the turn again. With auto-update on, Atlas analyzes the selected alternate; with it off, click Analyze. An older reply or modified earlier history still requires Rebuild. First build, Rebuild and older saves don't have a pre-reply checkpoint yet; the next successfully analyzed new reply starts this rolling backup.
+**Swipes and regenerations:** Atlas replays the newest reply from its pre-reply checkpoint, so alternating endings doesn't advance the turn again or carry over items and events from a discarded ending. With auto-update off, click Analyze after selecting the new reply. If an older save, first build, or Rebuild left no pre-reply checkpoint, Atlas reconstructs the earlier story once, then analyzes only the selected ending and saves both together. This first recovery can take longer and may redraw maps or omit Atlas-only corrections that aren't in the story. Later swipes reuse the checkpoint, including after reload. Changes to earlier replies still require Rebuild.
 
 In Atlas Settings, choose an existing Lumiverse connection for Updates and optionally a larger-context connection for Rebuild & first build. If unset, Rebuild uses the Updates connection. Direct Atlas edits use the Updates connection.
 

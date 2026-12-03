@@ -27,10 +27,10 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   const handlers = new Map<string, Function>()
   let frontend!: Function
   let intercept!: Function
-  const result: {next: unknown; during?:()=>void; finish?:string; unfinished?:boolean} = {next:quiet}
+  const result: {next: unknown; during?:()=>void; duringSave?:(key:string)=>void; finish?:string; unfinished?:boolean} = {next:quiet}
   ;(globalThis as Bag).spindle = {
     host:{capabilities:{'chat-lean-messages-v1':1}}, permissions:{has:()=>true,onChanged:()=>()=>{}},
-    userStorage:{getJson:async(key:string,{fallback}:Bag)=>structuredClone(files.has(key)?files.get(key):fallback),setJson:async(key:string,v:unknown)=>{files.set(key,structuredClone(v));writes.push(key)}},
+    userStorage:{getJson:async(key:string,{fallback}:Bag)=>structuredClone(files.has(key)?files.get(key):fallback),setJson:async(key:string,v:unknown)=>{result.duringSave?.(key);files.set(key,structuredClone(v));writes.push(key)},delete:async(key:string)=>{files.delete(key)}},
     connections:{list:async()=>[{id:'selected',name:'Chosen connection',model:'fixture-model',provider:'fixture'}]},
     chats:{get:async()=>({id:chat,character_id:'char'}),getActive:async()=>({id:chat})},
     chat:{getMessages:async(_id:string,opt?:Bag)=>structuredClone(opt?.tail ? rows.slice(-opt.tail) : rows)},
@@ -169,6 +169,173 @@ test('Analyze keeps legacy notes through a world-only turn and a new wallet bala
   expect(snapshot).toContain('<currency>Transit tokens</currency><amount>2</amount>')
 })
 
+test('the first swipe after Rebuild recovers a pre-turn checkpoint once and never imports the rejected ending', async()=>{
+  const rows = [...old,msg('u2','user','I look around.'),msg('a2','assistant','Discarded ending: you find a ruby.')]
+  const initial = await harness(rows,{})
+  initial.result.next = {statePatch:{inv:{items:{ruby:{name:'Ruby',quantity:'1'}}}},mapPatch:{}}
+  expect((await initial.run('rebuild')).status).toBe('ready')
+  expect(initial.files.get(jsonKey).previousTurn).toBeUndefined()
+  const h = await harness(rows,Object.fromEntries(initial.files))
+  const oldSave = structuredClone(h.files.get(jsonKey))
+  rows[3] = {...rows[3],swipe_id:1,content:'You find silver.'}
+  h.result.next = {statePatch:{world:{fields:{ct:'28'}},inv:{items:{compass:{name:'Compass',quantity:'1'}}}},mapPatch:{}}
+  h.result.during = () => {
+    if (h.requests.length === 2) h.result.next = {statePatch:{inv:{items:{silver:{name:'Silver',quantity:'1'}}}},mapPatch:{}}
+  }
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  await h.until(()=>h.notices.some(x=>['ready','stale','error'].includes(x.status)))
+  expect(h.notices.at(-1)?.status).toBe('ready')
+  expect(h.requests).toHaveLength(2)
+  const seed = h.requests[0].messages[1].content
+  expect(seed).toContain(old[1].content)
+  expect(seed).not.toContain('I look around.')
+  expect(seed).not.toContain('Discarded ending')
+  expect(seed).not.toContain('You find silver.')
+  const latest = h.files.get(jsonKey)
+  expect(latest.previousTurn.state.analyzedMessageId).toBe('a1')
+  expect(h.notices.at(-1)?.internalState.sections.inv).toContain('Silver')
+  expect(h.notices.at(-1)?.internalState.sections.inv).not.toContain('Ruby')
+  expect(h.notices.at(-1)?.internalState.sections.world).toContain('<ct>29</ct>')
+  expect(h.writes.filter(path => path === jsonKey)).toEqual([jsonKey])
+  const backupPath = h.writes.find(path => path.startsWith('lumi-atlas-v2/swipe-backups/'))
+  expect(backupPath).toBeDefined()
+  expect(h.files.get(backupPath!)).toEqual(oldSave)
+  expect(latest).not.toEqual(oldSave)
+  const restarted = await harness(rows,Object.fromEntries(h.files))
+  rows[3] = {...rows[3],swipe_id:2,content:'You find nothing.'}
+  expect((await restarted.run()).status).toBe('ready')
+  expect(restarted.requests).toHaveLength(1)
+  expect((await restarted.init()).internalState.sections.inv).toContain('Compass')
+  expect((await restarted.init()).internalState.sections.inv).not.toContain('Silver')
+})
+
+test('selecting a different latest swipe during Rebuild does not poison the saved Atlas', async()=>{
+  const rows = [...old, msg('u2','user','I look.'), msg('a2','assistant','The original ending.')]
+  const h = await harness(rows,{})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  await h.send({type:'set_chat_config',chatId:chat,autoUpdate:false})
+  const saved = structuredClone(h.files.get(jsonKey))
+  h.result.during = () => {
+    h.result.during = undefined
+    rows[3] = {...rows[3], swipe_id:1, content:'The selected ending.'}
+    h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  }
+  await h.send({type:'analyze',chatId:chat,mode:'rebuild'})
+  await h.until(()=>h.notices.some(x=>x.status==='stale' || (x.status==='idle' && x.state?.stale)))
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  expect((await h.run()).status).toBe('ready')
+  expect(h.files.get(jsonKey).sourceRevision.swipe_id).toBe(1)
+})
+
+test('a valid recovered base is reused when the selected swipe changes during recovery', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','You find a ruby.')]
+  const h = await harness(rows,{})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  rows[3] = {...rows[3],swipe_id:1,content:'You find silver.'}
+  h.result.during = () => {
+    h.result.during = undefined
+    rows[3] = {...rows[3],swipe_id:2,content:'You find amber.'}
+    h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  }
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  await h.until(()=>h.files.get(jsonKey).sourceRevision.swipe_id===2)
+  expect(h.requests).toHaveLength(3) // original Rebuild, one recovery, one Analyze
+  expect(JSON.parse(h.requests[2].messages[1].content).turn.at(-1).content).toBe('You find amber.')
+  expect(h.writes.filter(path => path === jsonKey)).toEqual([jsonKey,jsonKey])
+})
+
+test('a swipe during the recovery write restores the previous save without announcing success', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','The original ending.')]
+  const h = await harness(rows,{})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  await h.send({type:'set_chat_config',chatId:chat,autoUpdate:false})
+  const saved = structuredClone(h.files.get(jsonKey))
+  const n = h.notices.length
+  rows[3] = {...rows[3], swipe_id:1,content:'The first alternate.'}
+  h.result.duringSave = key => {
+    if (key !== jsonKey) return
+    h.result.duringSave = undefined
+    rows[3] = {...rows[3],swipe_id:2,content:'The selected alternate.'}
+    h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  }
+  await h.send({type:'analyze',chatId:chat,mode:'update'})
+  await h.until(()=>h.notices.slice(n).some(x=>x.status==='idle' && x.state?.stale))
+  expect(h.notices.slice(n).some(x=>x.status==='ready')).toBe(false)
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  expect((await h.run()).status).toBe('ready')
+  expect(h.files.get(jsonKey).sourceRevision.swipe_id).toBe(2)
+  expect(h.requests).toHaveLength(4)
+})
+
+test('manual Analyze recovers when deleting the active swipe leaves its replacement at the same index', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','The original ending.')]
+  const h = await harness(rows,{})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  await h.send({type:'set_chat_config',chatId:chat,autoUpdate:false})
+  rows[3] = {...rows[3],content:'The remaining ending.'}
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'deleted',swipeId:0,previousSwipeId:0})
+  await h.until(()=>h.notices.some(x=>x.status==='idle' && x.state?.stale))
+  expect(h.requests).toHaveLength(1)
+  const restarted = await harness(rows,Object.fromEntries(h.files))
+  expect((await restarted.init()).statusMessage).toContain('no Rebuild is needed')
+  expect((await restarted.run()).status).toBe('ready')
+  expect(restarted.files.get(jsonKey).sourceRevision.content).toBe('The remaining ending.')
+  expect(restarted.requests).toHaveLength(2)
+})
+
+test('manual recovery can retry a rejected alternate without paying for the earlier story again', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','You find the original item.')]
+  const h = await harness(rows,{})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  await h.send({type:'set_chat_config',chatId:chat,autoUpdate:false})
+  const saved = structuredClone(h.files.get(jsonKey))
+  rows[3] = {...rows[3], swipe_id:1,content:'You find a different item.'}
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  await h.until(()=>h.notices.some(x=>x.status==='idle'))
+  expect(h.requests).toHaveLength(1)
+  h.result.during = () => {
+    if (h.requests.length === 3) h.result.next = {statePatch:{invalid_section:{}},mapPatch:{}}
+  }
+  expect((await h.run()).status).toBe('error')
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  h.result.during = undefined
+  h.result.next = quiet
+  expect((await h.run()).status).toBe('ready')
+  expect(h.requests).toHaveLength(4)
+  expect(h.files.get(jsonKey).sourceRevision.swipe_id).toBe(1)
+  expect(h.files.get(jsonKey).previousTurn.state.analyzedMessageId).toBe('a1')
+})
+
+test('swiping an earlier reply still requires reconciliation and does not run the recovery model', async()=>{
+  const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','You find a ruby.')]
+  const h = await harness(rows,{})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  rows[1] = {...rows[1],swipe_id:1,content:'The sun stays up.'}
+  h.event('MESSAGE_SWIPED',{message:rows[1],action:'navigated'})
+  await h.until(()=>h.notices.some(x=>x.status==='stale'))
+  expect(h.requests).toHaveLength(1)
+  expect(h.files.get(jsonKey).state.stale).toBe(true)
+})
+
+test('regenerating a latest reply without a pre-turn checkpoint does not mark its blank staging swipe stale', async()=>{
+  const rows = [...old,msg('u2','user','I look around.'),msg('a2','assistant','You find a ruby.')]
+  const h = await harness(rows,{})
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const gen = {generationId:'regen',generationType:'regenerate',targetMessageId:'a2',targetSwipeId:1}
+  rows[3] = {...rows[3],content:'',swipe_id:1}
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'added'})
+  h.event('GENERATION_STARTED',gen)
+  await h.until(()=>h.notices.some(x=>x.status==='idle' || x.status==='stale'))
+  expect(h.notices.at(-1)?.status).toBe('idle')
+  rows[3] = {...rows[3],content:'You find nothing.'}
+  h.event('MESSAGE_EDITED',{message:rows[3]})
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'updated'})
+  h.event('GENERATION_ENDED',{...gen,messageId:'a2'})
+  await h.until(()=>h.files.get(jsonKey).sourceRevision.swipe_id===1)
+  expect(h.requests).toHaveLength(3)
+  expect(h.notices.some(x=>x.status==='stale')).toBe(false)
+})
+
 test('latest swipes reuse the persisted pre-reply checkpoint until the next turn commits', async()=>{
   const rows = [...old,msg('u2','user','I look around.'),msg('a2','assistant','You find a ruby.')]
   const initial = await harness(rows)
@@ -262,9 +429,10 @@ test('malformed archive in a swipe checkpoint cannot overwrite the current save'
   const h = await harness(rows,Object.fromEntries(initial.files))
   expect((await h.init()).error).toBeNull()
   rows[3] = {...rows[3],swipe_id:1,content:'You find silver.'}
-  expect((await h.run()).status).toBe('stale')
-  expect(h.requests).toHaveLength(0)
-  expect(h.files.get(jsonKey).archives).toEqual(saved.archives)
+  h.result.next = {statePatch:{invalid_section:{}},mapPatch:{}}
+  expect((await h.run()).status).toBe('error')
+  expect(h.requests).toHaveLength(1) // reconstruct rather than using the malformed backup
+  expect(h.files.get(jsonKey)).toEqual(saved)
 })
 
 test('regeneration reads the pre-reply state and analyzes only the final selected response', async()=>{
