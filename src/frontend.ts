@@ -15,6 +15,7 @@ import type {
   EffectiveConfig,
   FrontendToBackendMessage,
   MapLayer,
+  Pin,
   Scale,
   Tile,
 } from './types.js'
@@ -1227,6 +1228,9 @@ export function setup(ctx: SpindleFrontendContext) {
     const result: MapLayer[] = []
     const active = state.atlas?.maps?.[scale]
     if (active && active.tiles.length > 0) result.push(active)
+    if (scale === 'local') for (const plan of state.atlas?.chartedZones ?? []) {
+      if (plan.tiles.length && !result.some(layer => sameMapZone(layer, plan))) result.push(plan)
+    }
     for (const archived of state.archives[scale] ?? []) {
       if (archived && archived.tiles.length > 0 && !result.some(layer => sameMapZone(layer, archived))) result.push(archived)
     }
@@ -1371,7 +1375,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const strokeColor = road.kind === 'sea_route' ? '#60a5fa' : road.kind === 'transit' ? '#c084fc' : road.kind === 'stairs' ? '#fde047' : '#d4b47c'
           roadsLayer.append(svgEl('line', { x1, y1, x2, y2, stroke: 'rgba(15,17,26,0.68)', 'stroke-width': road.kind === 'road' ? 1.2 : 0.88, 'stroke-linecap': 'round' }))
           const line = svgEl('line', { x1, y1, x2, y2, stroke: strokeColor, 'stroke-width': road.kind === 'road' ? 0.6 : 0.42, 'stroke-linecap': 'round' })
-          if (road.kind === 'path' || road.kind === 'sea_route' || road.kind === 'stairs') line.setAttribute('stroke-dasharray', '1.3 1.0')
+          if (road.basis === 'charted' || road.kind === 'path' || road.kind === 'sea_route' || road.kind === 'stairs') line.setAttribute('stroke-dasharray', '1.3 1.0')
           roadsLayer.append(line)
         }
       }
@@ -1391,7 +1395,7 @@ export function setup(ctx: SpindleFrontendContext) {
         const baseFont = Math.max(0.95, Math.min(state.scale === 'local' ? 1.95 : 2.35, usableW / 6.6, labelZoneH / (tile.sizeLabel && !isFog ? 3.8 : 2.6)))
         const maxChars = Math.max(4, Math.floor(usableW / (baseFont * 0.6)))
         const maxLines = labelZoneH >= baseFont * 4.2 ? 3 : labelZoneH >= baseFont * 2.5 ? 2 : 1
-        const rawLabel = isFog ? `🔒 ${tile.name}` : tile.name
+        const rawLabel = isFog && (tile.basis !== 'charted' || tile.status === 'locked') ? `🔒 ${tile.name}` : tile.name
         const lines = wrapTextLines(rawLabel, maxChars, maxLines)
         const lineHeight = baseFont * 1.18
         const sizeFont = baseFont * 0.72
@@ -1442,7 +1446,7 @@ export function setup(ctx: SpindleFrontendContext) {
           pinLabel.textContent = shortPinLabel(pin.name, maxPinChars)
           pinGroup.append(pinLabel)
           const pinTitle = svgEl('title')
-          pinTitle.textContent = `${pin.name}${pin.note ? ` — ${pin.note}` : ''}`
+          pinTitle.textContent = pinLabelText(pin)
           pinGroup.append(pinTitle)
           pinGroup.addEventListener('click', (ev) => { ev.stopPropagation(); state.selectedTileId = tile.id; renderAll() })
           tilePinGroup.append(pinGroup)
@@ -1451,6 +1455,11 @@ export function setup(ctx: SpindleFrontendContext) {
       }
       svg.append(pinsLayer)
     }
+  }
+
+  function pinLabelText(pin: Pin): string {
+    const presence = pin.presence === 'simulated' ? ' — Simulated' : pin.presence === 'last_known' ? ' — Last known' : pin.presence === 'confirmed' ? ' — Confirmed' : ''
+    return `${pin.name}${presence}${pin.note ? ` (${pin.note})` : ''}`
   }
 
   // ── Render: Inspector ──
@@ -1471,6 +1480,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const statusClass = tile.status === 'current' || layer.currentTileId === tile.id ? 'la-pill la-pill-current' : tile.status === 'locked' || tile.status === 'unexplored' ? 'la-pill la-pill-locked' : 'la-pill'
     pills.append(el('span', statusClass, layer.currentTileId === tile.id ? 'here' : tile.status))
     pills.append(el('span', 'la-pill', tile.kind))
+    if (tile.basis === 'charted') pills.append(el('span', 'la-pill', 'Charted'))
     if (tile.sizeLabel) pills.append(el('span', 'la-pill', tile.sizeLabel))
     head.append(pills)
     inspector.append(head)
@@ -1482,13 +1492,13 @@ export function setup(ctx: SpindleFrontendContext) {
       inspector.append(ul)
     }
     if (tile.pins.length > 0) {
-      inspector.append(el('div', 'la-insp-section-label', 'Characters Here'))
+      inspector.append(el('div', 'la-insp-section-label', 'Character Pins'))
       const row = el('div', 'la-chip-row')
       for (const pin of tile.pins) {
         const chip = el('span', 'la-pin-chip')
         const dot = el('span', 'la-pin-dot')
         dot.style.background = defaultPinColor(pin)
-        chip.append(dot, document.createTextNode(pin.note ? `${pin.name} (${pin.note})` : pin.name))
+        chip.append(dot, document.createTextNode(pinLabelText(pin)))
         row.append(chip)
       }
       inspector.append(row)

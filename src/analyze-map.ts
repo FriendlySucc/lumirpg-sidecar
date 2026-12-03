@@ -1,16 +1,18 @@
 import { emptyLayer, isValidHexColor, resolveOverlaps, SCALES, slugify } from './geometry.js'
+import { addChartedZones, archiveLocalZone, chooseLocalZone } from './charted-zones.js'
 import type { AtlasState, MapLayer, Pin, Road, Scale, Tile } from './types.js'
 
 const KINDS = ['room', 'hallway', 'street', 'shop', 'landmark', 'settlement', 'district', 'region', 'kingdom', 'mountain', 'water', 'forest', 'desert', 'marsh', 'ruin', 'exit', 'other'] as const
 const STATUSES = ['current', 'visited', 'known', 'rumored', 'locked', 'unexplored'] as const
 const ROADS = ['road', 'path', 'door', 'stairs', 'transit', 'sea_route'] as const
-const TILE_FIELDS = ['id', 'name', 'kind', 'status', 'x', 'y', 'w', 'h', 'floor', 'sizeLabel', 'color', 'summary']
-const MOVE_FIELDS = ['scale', 'name', 'pinId', 'toTile']
+const TILE_FIELDS = ['id', 'name', 'kind', 'status', 'x', 'y', 'w', 'h', 'floor', 'sizeLabel', 'color', 'summary', 'basis']
+const MOVE_FIELDS = ['scale', 'name', 'pinId', 'toTile', 'presence']
+const PRESENCE = ['confirmed', 'last_known', 'simulated'] as const
 
 export const ANALYZE_MAP_FORMAT = `Read atlas.maps[scale]: .id is the active map; .tiles[].id identifies a tile; .tiles[].pins[] gives its occupants (id, name, isPlayer); .roads[] uses endpoint tile IDs. Use exact saved IDs/names, not display labels for tile IDs.
-Write mapPatch:{} for no map change. Only keys: movePins, local, region, world. For a tile crossing use {"movePins":[{"scale":"local","name":"Kris Lyons","toTile":"stable_id"}]}. One move per saved pin per scale; pinId may replace or disambiguate name. toTile may be added in this patch. Never rebuild pins or move other scales by inference. Player moves set currentTileId, activeFloor and tile status automatically.
-Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id starts a new map: give its name and at least one named tile. New IDs are lowercase underscore slugs (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
-Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${KINDS.join('|')}; status: ${STATUSES.join('|')}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). Pin: {id,name,x?,y?,note?,color?,isPlayer?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join('|')}. Reference only tiles on the resulting map. Omit unchanged geometry.`
+Write mapPatch:{} for no map change. Only keys: movePins, local, region, world, localZones. On a significant arrival, localZones can add connected plans for relevant nearby sites: [{id,name,tiles,roads}], without a current tile or player pin. Omit if not needed. For a tile crossing use {"movePins":[{"scale":"local","name":"Kris Lyons","toTile":"stable_id"}]}. One move per saved pin per scale; pinId may replace or disambiguate name. toTile may be added in this patch. An optional presence (confirmed|last_known|simulated) updates the NPC's provenance; use the same destination to update provenance without moving. Never simulate the player. Never rebuild pins or move other scales by inference. Player moves set currentTileId, activeFloor and tile status automatically.
+Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id not in atlas.chartedZones starts a new map: give its name and at least one named tile. For a saved local zone, supply only its id and currentTileId (optionally the matching activeFloor). New IDs are lowercase underscore slugs (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
+Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${KINDS.join('|')}; status: ${STATUSES.join('|')}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). New schematic tiles and routes may carry basis:"charted". Pin: {id,name,x?,y?,note?,color?,isPlayer?,presence?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join('|')}. Reference only tiles on the resulting map. Omit unchanged geometry.`
 
 type Row = Record<string, unknown>
 
@@ -63,7 +65,7 @@ function floor(value: unknown, scale: Scale, path: string): number {
 }
 
 function newPin(raw: unknown, path: string): Pin {
-  const row = object(raw, ['id', 'name', 'x', 'y', 'note', 'color', 'isPlayer'], path)
+  const row = object(raw, ['id', 'name', 'x', 'y', 'note', 'color', 'isPlayer', 'presence'], path)
   const pin: Pin = {
     id: newId(text(row.id, `${path}.id`), `${path}.id`), name: text(row.name, `${path}.name`),
     x: 'x' in row ? number(row.x, 0, 1, 0, `${path}.x`) : 0.5,
@@ -74,6 +76,10 @@ function newPin(raw: unknown, path: string): Pin {
   if ('isPlayer' in row) {
     if (typeof row.isPlayer !== 'boolean') invalid(`${path}.isPlayer`, 'expected a boolean')
     pin.isPlayer = row.isPlayer
+  }
+  if ('presence' in row) {
+    pin.presence = choice(row.presence, PRESENCE, `${path}.presence`)
+    if (pin.isPlayer && pin.presence !== 'confirmed') invalid(path, 'player location cannot be simulated')
   }
   return pin
 }
@@ -101,6 +107,10 @@ function editTile(row: Row, old: Tile | undefined, id: string, scale: Scale, i: 
   for (const key of ['x', 'y'] as const) if (key in row) tile[key] = number(row[key], -120, 120, 5, `${path}.${key}`)
   for (const key of ['w', 'h'] as const) if (key in row) tile[key] = number(row[key], 5, 60, 5, `${path}.${key}`)
   if ('color' in row) tile.color = color(row.color, `${path}.color`)
+  if ('basis' in row) {
+    if (old && old.basis !== 'charted') invalid(`${path}.basis`, 'cannot reclassify saved geometry')
+    tile.basis = choice(row.basis, ['charted'] as const, `${path}.basis`)
+  }
   if ('kind' in row) tile.kind = choice(row.kind, KINDS, `${path}.kind`)
   if ('status' in row) tile.status = choice(row.status, STATUSES, `${path}.status`)
   if ('floor' in row) tile.floor = floor(row.floor, scale, `${path}.floor`)
@@ -177,12 +187,16 @@ function editLayer(old: MapLayer, raw: unknown, scale: Scale, focus: Focus): Map
     touchedRoads.add(key)
     const road: Road = before ? { ...before } : { from, to, kind: scale === 'local' ? 'door' : 'road' }
     if ('kind' in row) road.kind = choice(row.kind, ROADS, `${p}.kind`)
+    if ('basis' in row) {
+      if (before && before.basis !== 'charted') invalid(`${p}.basis`, 'cannot reclassify a saved route')
+      road.basis = choice(row.basis, ['charted'] as const, `${p}.basis`)
+    }
     if ('label' in row) road.label = text(row.label, `${p}.label`)
     if (before) roads[roads.indexOf(before)] = road; else roads.push(road)
   }
   for (const [i, rawRoad] of roadPatches.entries()) {
     const p = `${path}.roads[${i}]`
-    const row = object(rawRoad, ['from', 'to', 'kind', 'label'], p)
+    const row = object(rawRoad, ['from', 'to', 'kind', 'label', 'basis'], p)
     upsertRoad(text(row.from, `${p}.from`), text(row.to, `${p}.to`), row, p, false)
   }
   for (const { from, to } of links) upsertRoad(from, to, {}, `${path}.connections`, true)
@@ -208,10 +222,13 @@ function movePin(layer: MapLayer, move: Row, moved: Set<Pin>, path: string, focu
   if (moved.has(pin)) invalid(path, 'two moves for the same pin')
   moved.add(pin)
   if (pin.isPlayer) pointAt(focus, to.id, path)
-  if (from === to) return layer
+  const presence = 'presence' in move ? choice(move.presence, PRESENCE, `${path}.presence`) : pin.presence
+  if (pin.isPlayer && presence && presence !== 'confirmed') invalid(path, 'player location cannot be simulated')
+  const nextPin = presence === pin.presence ? pin : {...pin, presence}
+  if (from === to) return nextPin === pin ? layer : {...layer, tiles:layer.tiles.map(tile => tile === to ? {...tile, pins:tile.pins.map(p => p === pin ? nextPin : p)} : tile)}
 
   const tiles = layer.tiles.map(tile => {
-    if (tile === to) return { ...to, pins: [...to.pins, pin], status: pin.isPlayer ? 'current' as const : to.status }
+    if (tile === to) return { ...to, pins: [...to.pins, nextPin], status: pin.isPlayer ? 'current' as const : to.status }
     if (tile === from) return { ...from, pins: from.pins.filter(p => p !== pin),
       status: pin.isPlayer && from.status === 'current' ? 'visited' as const : from.status }
     return tile
@@ -221,12 +238,31 @@ function movePin(layer: MapLayer, move: Row, moved: Set<Pin>, path: string, focu
 
 /** Apply only a normal Analyze diff. No writes to the input or the legacy Rebuild path. */
 export function applyAnalyzeMap(previous: AtlasState, mapPatch: unknown): AtlasState {
-  const patch = object(mapPatch, [...SCALES, 'movePins'], 'mapPatch')
+  const patch = object(mapPatch, [...SCALES, 'movePins', 'localZones'], 'mapPatch')
   if (!Object.keys(patch).length) return previous
-  const maps = { ...previous.maps }
+  const withZones = Object.hasOwn(patch, 'localZones') ? addChartedZones(previous, patch.localZones, (base, raw) => editLayer(base, raw, 'local', {statuses:new Map()})) : previous
+  let activated = chooseLocalZone(withZones, patch.local)
+  const maps = { ...activated.maps }
   const makeFocus = (): Focus => ({statuses:new Map()})
   const focus = {local:makeFocus(), region:makeFocus(), world:makeFocus()}
+  if (activated !== withZones) {
+    const arrival = object(patch.local, ['id', 'currentTileId', 'activeFloor'], 'mapPatch.local (reuse the saved layout)')
+    if (!Object.hasOwn(arrival, 'currentTileId')) invalid('mapPatch.local.currentTileId', 'required on entering a charted zone')
+  }
   for (const scale of SCALES) if (Object.hasOwn(patch, scale)) maps[scale] = editLayer(maps[scale], patch[scale], scale, focus[scale])
+  const reusedZone = activated !== withZones
+  if (!reusedZone && maps.local.id !== withZones.maps.local.id && withZones.maps.local.tiles.length) {
+    activated = {...activated,chartedZones:archiveLocalZone(withZones.maps.local, withZones.chartedZones ?? [])}
+  }
+  if (maps.local.id !== previous.maps.local.id && (reusedZone || focus.local.id)) {
+    const player = withZones.maps.local.tiles.flatMap(t => t.pins).find(p => p.isPlayer)
+    const destination = focus.local.id ?? maps.local.currentTileId
+    if (!destination) invalid('mapPatch.local.currentTileId', 'required on entering a charted zone')
+    if (player && !maps.local.tiles.some(t => t.pins.some(p => p.isPlayer))) {
+      if (maps.local.tiles.some(t => t.pins.some(p => p.id === player.id))) invalid('mapPatch.local', 'player pin ID conflicts with an NPC')
+      maps.local = {...maps.local, tiles: maps.local.tiles.map(t => t.id === destination ? {...t, pins:[...t.pins, player]} : t)}
+    }
+  }
   const moved: Record<Scale, Set<Pin>> = { local: new Set(), region: new Set(), world: new Set() }
   const moves = Object.hasOwn(patch, 'movePins') ? list(patch.movePins, 'mapPatch.movePins') : []
   for (const [i, raw] of moves.entries()) {
@@ -251,5 +287,5 @@ export function applyAnalyzeMap(previous: AtlasState, mapPatch: unknown): AtlasS
       maps[scale] = {...layer,currentTileId:id,activeFloor,tiles:layer.tiles.map(t => t.id === id && t.status !== 'current' ? {...t,status:'current'} : t.id !== id && t.status === 'current' ? {...t,status:'visited'} : t)}
     }
   }
-  return SCALES.some(scale => maps[scale] !== previous.maps[scale]) ? { ...previous, maps } : previous
+  return activated !== previous || SCALES.some(scale => maps[scale] !== previous.maps[scale]) ? { ...activated, maps } : previous
 }

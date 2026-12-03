@@ -134,6 +134,13 @@ function validCheckpointLayer(layer: MapLayer | undefined, scale: Scale): boolea
     Array.isArray(layer.roads) && layer.roads.every(r => r && typeof r.from === 'string' && typeof r.to === 'string' && typeof r.kind === 'string'))
 }
 
+function validChartedZones(state: AtlasState): boolean {
+  const zones = state.chartedZones
+  return zones === undefined || (Array.isArray(zones) && zones.every(layer =>
+    validCheckpointLayer(layer, 'local') && layer.currentTileId === null && layer.id !== state.maps.local.id &&
+    !layer.tiles.some(t => t.pins.some(p => p.isPlayer))) && new Set(zones.map(z => z.id)).size === zones.length)
+}
+
 function normalizeReasoningMode(raw: unknown): 'inherit' | 'off' {
   return raw === 'off' ? 'off' : 'inherit'
 }
@@ -174,7 +181,7 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
       const s = raw.state
       if (raw.schema !== (v2 === null ? 1 : 2) || s?.chatId !== rt.chatId || s.version !== 1 || !s.maps ||
           !(['local','region','world'] as const).every(scale => Array.isArray(s.maps[scale]?.tiles) && Array.isArray(s.maps[scale]?.roads)) ||
-          (raw.schema === 2 && Boolean(s.analyzedMessageId) && !raw.internalState)) {
+          !validChartedZones(s) || (raw.schema === 2 && Boolean(s.analyzedMessageId) && !raw.internalState)) {
         throw new Error('Stored chat record is malformed; refusing to replace it.')
       }
       const record: ChatRecord = {
@@ -198,7 +205,7 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
           previous.state?.chatId === rt.chatId && previous.state.version === 1 && !previous.state.stale &&
           previous.state.analyzedMessageId !== previous.targetId && /^[a-f0-9]{64}$/.test(previous.inputHash) &&
           (['local','region','world'] as const).every(scale => validCheckpointLayer(previous.state.maps?.[scale], scale) &&
-            Array.isArray(previous.archives?.[scale]) && previous.archives[scale].every(layer => validCheckpointLayer(layer, scale)))) {
+            Array.isArray(previous.archives?.[scale]) && previous.archives[scale].every(layer => validCheckpointLayer(layer, scale))) && validChartedZones(previous.state)) {
         try { record.previousTurn = {...previous, internalState: decodeStoredState(previous.internalState)} }
         catch { spindle.log.warn('LumiAtlas: invalid swipe checkpoint; the current save is unaffected.') }
       }
@@ -537,6 +544,11 @@ function archiveLayerIfChanged(record: ChatRecord, nextState: AtlasState, rebuil
   }
 
   for (const scale of ['local', 'region', 'world'] as Scale[]) {
+    if (scale === 'local' && nextState.chartedZones) {
+      const currentIds = new Set([nextState.maps.local.id, ...nextState.chartedZones.map(z => z.id)])
+      archives.local = archives.local.filter(layer => !currentIds.has(layer.id))
+      if (currentIds.has(record.state.maps.local.id)) continue
+    }
     const prevLayer = record.state.maps[scale]
     const nextLayer = nextState.maps[scale]
     if (prevLayer.tiles.length > 0 && prevLayer.id !== nextLayer.id && !(rebuilding && sameMapZone(prevLayer, nextLayer))) {
@@ -1069,6 +1081,7 @@ function registerSimulationInterceptor(): void {
       const record = await loadChatRecord(rt)
       if (!record.config.enabled || record.state.stale || !record.internalState) return messages
       let snapshot = record.internalState
+      let atlas = record.state
       const target = context.excludeMessageId ??
         (rt.generation?.id === context.generationId ? rt.generation?.start.targetMessageId : undefined)
       if (isReplacementGeneration(context.generationType) && target === record.state.analyzedMessageId) {
@@ -1077,12 +1090,13 @@ function registerSimulationInterceptor(): void {
         const base = replacementBase(record, history.sources)
         if (!base) return messages
         snapshot = base.internalState
+        atlas = base.state
       } else if (record.sourceRevision && record.previousTurn && spindle.permissions.has('chat_mutation')) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id)
         if (!active.latestSource || !sameSourceRevision(record.sourceRevision, active.latestSource)) return messages
         if (isReplacementGeneration(context.generationType) && typeof target === 'string' && active.sources.some(row => row.id === target)) return messages
       }
-      const prepared = prepareSimulationInterceptorResult(messages, snapshot)
+      const prepared = prepareSimulationInterceptorResult(messages, snapshot, atlas)
       if (!prepared.compatible) {
         spindle.log.warn(`LumiAtlas interceptor skipped chat ${context.chatId}: ${prepared.reason}`)
         return messages

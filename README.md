@@ -12,12 +12,12 @@ In Atlas Settings, choose an existing Lumiverse connection for Updates and optio
 
 For exported story history, import the lorebook into Lumiverse and attach it to the intended chat. First build and Rebuild send enabled entries from chat-attached books to the selected background model even if they did not activate in the latest scene. Atlas no longer imposes a character or page cap on these entries; the full request still has to fit the provider's context window. Atlas reports the number of entries included and warns about unreadable material. It does not edit the books. Confirmed events on the current chat branch take precedence over conflicting summaries. Unattached export files are not read.
 
-1. After a normal assistant reply is saved, LumiAtlas makes one call on the selected background connection. First-time setup and explicit Rebuild send the full visible story in order, plus available persona, character card and world lore. Rebuild uses earlier travel to preserve discovered hubs and routes, and public deeds and reactions to reconstruct faction standings. The local map focuses on the current area; other visited places remain in Locations. Rebuild shows how many story messages were included. The full request must fit the selected model's context window; LumiAtlas does not silently substitute a recent-only transcript.
+1. After a normal assistant reply is saved, LumiAtlas makes one call on the selected background connection. First-time setup and explicit Rebuild send the full visible story in order, plus available persona, character card and world lore. Rebuild uses earlier travel to preserve discovered hubs and routes, and public deeds and reactions to reconstruct faction standings. It charts the wider setting from lore before the player explores it, maps the current site as a connected floor plan, and can prepare other relevant sites (such as the player's home) in advance. Open Map → Local → Zone to browse saved plans without moving the player. Rebuild shows how many story messages were included. The full request must fit the selected model's context window; LumiAtlas does not silently substitute a recent-only transcript.
 2. First build and Rebuild read enabled character-bound lorebook entries as well as chat-attached books, even if no keyword fired. Atlas uses the character card, those books and the visible branch to seed a setting-independent cast. An NPC doesn't need to meet the player first. Off-screen activity is distinguished from confirmed events and does not create player knowledge or guarantee an encounter.
 3. Once seeded, Analyze gets just the new user action(s), the completed reply, and a read-only JSON snapshot of the current simulation; it does not reread the books. It reviews the saved cast and the five in-character Thoughts questions even during an unrelated scene. Off-screen routines can progress when in-story time and prerequisites allow; quiet turns can still return `{"statePatch":{},"mapPatch":{}}`. There is no second call or audit report. Rebuild once on an existing chat to pick up unencountered cast from its source material.
-4. Changes are validated together before saving. Omitted fields and tiles stay put. A step within a tile changes no geometry; crossing a mapped boundary can move a named pin without regenerating either tile. The extension advances a saved numeric turn counter once. Clicking Analyze again on the same committed reply does not call the model again.
+4. Changes are validated together before saving. Omitted fields and tiles stay put. A step within a tile changes no geometry. Entering a mapped building reuses its floor plan; entering an uncharted site can generate its connected layout in the same turn. NPC pins distinguish confirmed, last-known and simulated positions. Simulated movement does not confirm a visit or give the player that knowledge. The extension advances a saved numeric turn counter once. Clicking Analyze again on the same committed reply does not call the model again.
 5. Before the next RP generation, the prompt interceptor supplies the committed
-   state as read-only continuity context for a verified compatible Vexa preset.
+   state and a compact map excerpt as read-only continuity context for compatible prompts. Charted geometry is a stable schematic, not a witnessed visit, and the map excerpt omits private pin notes and hidden areas.
    Historical Internal States blocks are compacted, and generation instructions
    for those blocks are removed from the supported preset pages. Unsupported or
    edited presets fail closed and are left completely unchanged.
@@ -32,8 +32,8 @@ simulation after every reply.
   on-screen and off-screen characters, profiles, memories, thoughts, directional
   dynamics, relationships, reputation, inventory, leads and notes.
 - **Three Map Scales**:
-  - **Local**: 6-10 tile playable zones / floorplans with exits, multi-floor
-    support, and fog strictly for locked/private/hidden spaces.
+  - **Local**: connected playable floor plans with entrances, circulation, exits,
+    multi-floor navigation, and saved zones you can browse before entering.
   - **Region**: connected places with physical size markers, terrain tiles,
     roads, and character pins.
   - **World**: bordering regions/kingdoms/districts with distinct colors,

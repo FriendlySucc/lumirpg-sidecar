@@ -356,6 +356,7 @@ function normalizePin(raw: unknown, tileW: number, tileH: number, index: number)
     note: cleanText(row.note, 80) || undefined,
     color: isValidHexColor(row.color) ? row.color.trim() : undefined,
     isPlayer: row.isPlayer === true || row.is_player === true,
+    ...(row.presence === 'confirmed' || row.presence === 'last_known' || row.presence === 'simulated' ? {presence: row.presence} : {}),
   }
 }
 
@@ -490,7 +491,7 @@ export function sanitizeLayer(
       rawPins
         .map((p, idx) => normalizePin(p, w, h, idx))
         .filter((p): p is Pin => p !== null)
-        .slice(0, 16),
+        .slice(0, scale === 'local' ? 16 : 128),
     )
 
     const connections = Array.isArray(row.connections)
@@ -507,6 +508,7 @@ export function sanitizeLayer(
     const kind = normalizeKind(row.kind, scale)
 
     tiles.push({
+      ...(row.basis === 'charted' ? {basis: 'charted' as const} : {}),
       id,
       name,
       kind,
@@ -546,6 +548,7 @@ export function sanitizeLayer(
     const key = from < to ? `${from}::${to}` : `${to}::${from}`
     const kindRaw = cleanText(r.kind, 24).toLowerCase() as Road['kind']
     roadMap.set(key, {
+      ...(r.basis === 'charted' ? {basis: 'charted' as const} : {}),
       from,
       to,
       kind: VALID_ROAD_KINDS.has(kindRaw) ? kindRaw : scale === 'local' ? 'door' : 'road',

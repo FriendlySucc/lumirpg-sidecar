@@ -310,7 +310,8 @@ function normalizePin(raw, tileW, tileH, index) {
     y: clamp(ny, 0.22, 0.84),
     note: cleanText(row.note, 80) || undefined,
     color: isValidHexColor(row.color) ? row.color.trim() : undefined,
-    isPlayer: row.isPlayer === true || row.is_player === true
+    isPlayer: row.isPlayer === true || row.is_player === true,
+    ...row.presence === "confirmed" || row.presence === "last_known" || row.presence === "simulated" ? { presence: row.presence } : {}
   };
 }
 function tilesOverlap(a, b) {
@@ -430,11 +431,12 @@ function sanitizeLayer(raw, scale, previous) {
     const floor = scale === "local" ? clamp(Math.round(finiteNumber(row.floor, 0)), -10, 40) : 0;
     const features = Array.isArray(row.features) ? row.features.map((f) => cleanText(f, 120)).filter(Boolean).slice(0, 10) : [];
     const rawPins = Array.isArray(row.pins) ? row.pins : [];
-    const pins = spreadPins(rawPins.map((p, idx) => normalizePin(p, w, h, idx)).filter((p) => p !== null).slice(0, 16));
+    const pins = spreadPins(rawPins.map((p, idx) => normalizePin(p, w, h, idx)).filter((p) => p !== null).slice(0, scale === "local" ? 16 : 128));
     const connections = Array.isArray(row.connections) ? Array.from(new Set(row.connections.map((c) => slugify(cleanText(c, 64), "")).filter((c) => c && c !== id))).slice(0, 12) : [];
     const status = normalizeStatus(row.status);
     const kind = normalizeKind(row.kind, scale);
     tiles.push({
+      ...row.basis === "charted" ? { basis: "charted" } : {},
       id,
       name,
       kind,
@@ -471,6 +473,7 @@ function sanitizeLayer(raw, scale, previous) {
     const key = from < to ? `${from}::${to}` : `${to}::${from}`;
     const kindRaw = cleanText(r.kind, 24).toLowerCase();
     roadMap.set(key, {
+      ...r.basis === "charted" ? { basis: "charted" } : {},
       from,
       to,
       kind: VALID_ROAD_KINDS.has(kindRaw) ? kindRaw : scale === "local" ? "door" : "road",
@@ -1899,17 +1902,428 @@ function summarizeTurn(before, after, oldAtlas, newAtlas) {
   return changes;
 }
 
+// src/charted-zones.ts
+var MAX_ZONES = 20;
+function addChartedZones(atlas, raw, build) {
+  if (!Array.isArray(raw))
+    throw new Error("mapPatch.localZones: expected an array");
+  if (!raw.length)
+    return atlas;
+  const saved = atlas.chartedZones ?? [];
+  if (raw.length + saved.length > MAX_ZONES)
+    throw new Error("mapPatch.localZones: at most 20 saved local plans");
+  const ids = new Set([...saved.map((z) => z.id), atlas.maps.local.id]);
+  const zones = raw.map((value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error("Invalid local zone");
+    const { id, name, tiles, roads } = value;
+    if (typeof id !== "string" || !id || slugify(id, "") !== id || typeof name !== "string" || !name.trim() || !Array.isArray(tiles) || !tiles.length || tiles.length > 40 || roads !== undefined && (!Array.isArray(roads) || roads.length > 100) || Object.keys(value).some((k) => !["id", "name", "tiles", "roads"].includes(k)))
+      throw new Error("Invalid local zone: provide id, name, tiles and roads only");
+    if (ids.has(id))
+      throw new Error(`Local zone ${id} is already charted; reuse it`);
+    ids.add(id);
+    if (tiles.some((t) => Array.isArray(t?.pins) && t.pins.some((p) => p?.isPlayer || p?.is_player))) {
+      throw new Error("A charted local zone cannot place the player");
+    }
+    const zone = build(emptyLayer("local"), { id, name, tiles, ...roads === undefined ? {} : { roads } });
+    const connected = new Set([zone.tiles[0].id]);
+    const links = new Map;
+    for (const { from, to } of zone.roads) {
+      links.set(from, [...links.get(from) ?? [], to]);
+      links.set(to, [...links.get(to) ?? [], from]);
+    }
+    for (const tile of connected)
+      for (const target of links.get(tile) ?? [])
+        connected.add(target);
+    if (connected.size !== zone.tiles.length)
+      throw new Error(`Local zone ${id} must connect all tiles with routes`);
+    return {
+      ...zone,
+      currentTileId: null,
+      tiles: zone.tiles.map((t) => ({ ...t, status: t.status === "locked" || t.status === "rumored" ? t.status : "unexplored", basis: "charted" })),
+      roads: zone.roads.map((r) => ({ ...r, basis: "charted" }))
+    };
+  });
+  return { ...atlas, chartedZones: [...saved, ...zones] };
+}
+function archiveLocalZone(previous, zones) {
+  if (!previous.tiles.length)
+    return zones;
+  const inactive = { ...previous, currentTileId: null, tiles: previous.tiles.map((t) => ({
+    ...t,
+    status: t.status === "current" ? "visited" : t.status,
+    pins: t.pins.filter((p) => !p.isPlayer)
+  })) };
+  return [inactive, ...zones.filter((z) => z.id !== previous.id)].slice(0, MAX_ZONES);
+}
+function chooseLocalZone(atlas, patch) {
+  if (!patch || typeof patch !== "object" || !("id" in patch) || patch.id === atlas.maps.local.id)
+    return atlas;
+  const saved = atlas.chartedZones ?? [];
+  const zone = saved.find((z) => z.id === patch.id);
+  if (!zone)
+    return atlas;
+  const previous = atlas.maps.local;
+  return { ...atlas, maps: { ...atlas.maps, local: zone }, chartedZones: archiveLocalZone(previous, saved.filter((z) => z !== zone)) };
+}
+function localZoneIndex(atlas) {
+  return atlas.chartedZones?.map((z) => ({ id: z.id, name: z.name, tiles: z.tiles.map((t) => ({ id: t.id, name: t.name, floor: t.floor })) })) ?? [];
+}
+
+// src/analyze-map.ts
+var KINDS = ["room", "hallway", "street", "shop", "landmark", "settlement", "district", "region", "kingdom", "mountain", "water", "forest", "desert", "marsh", "ruin", "exit", "other"];
+var STATUSES = ["current", "visited", "known", "rumored", "locked", "unexplored"];
+var ROADS = ["road", "path", "door", "stairs", "transit", "sea_route"];
+var TILE_FIELDS = ["id", "name", "kind", "status", "x", "y", "w", "h", "floor", "sizeLabel", "color", "summary", "basis"];
+var MOVE_FIELDS = ["scale", "name", "pinId", "toTile", "presence"];
+var PRESENCE = ["confirmed", "last_known", "simulated"];
+var ANALYZE_MAP_FORMAT = `Read atlas.maps[scale]: .id is the active map; .tiles[].id identifies a tile; .tiles[].pins[] gives its occupants (id, name, isPlayer); .roads[] uses endpoint tile IDs. Use exact saved IDs/names, not display labels for tile IDs.
+Write mapPatch:{} for no map change. Only keys: movePins, local, region, world, localZones. On a significant arrival, localZones can add connected plans for relevant nearby sites: [{id,name,tiles,roads}], without a current tile or player pin. Omit if not needed. For a tile crossing use {"movePins":[{"scale":"local","name":"Kris Lyons","toTile":"stable_id"}]}. One move per saved pin per scale; pinId may replace or disambiguate name. toTile may be added in this patch. An optional presence (confirmed|last_known|simulated) updates the NPC's provenance; use the same destination to update provenance without moving. Never simulate the player. Never rebuild pins or move other scales by inference. Player moves set currentTileId, activeFloor and tile status automatically.
+Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id not in atlas.chartedZones starts a new map: give its name and at least one named tile. For a saved local zone, supply only its id and currentTileId (optionally the matching activeFloor). New IDs are lowercase underscore slugs (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
+Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${KINDS.join("|")}; status: ${STATUSES.join("|")}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). New schematic tiles and routes may carry basis:"charted". Pin: {id,name,x?,y?,note?,color?,isPlayer?,presence?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join("|")}. Reference only tiles on the resulting map. Omit unchanged geometry.`;
+function invalid(path, reason) {
+  throw new Error(`${path}: ${reason}`);
+}
+function object(value, keys, path) {
+  if (!value || typeof value !== "object" || ![null, Object.prototype].includes(Object.getPrototypeOf(value))) {
+    invalid(path, "expected a JSON object");
+  }
+  for (const key of Object.keys(value))
+    if (!keys.includes(key))
+      invalid(`${path}.${key}`, "unsupported field");
+  return value;
+}
+function list(value, path) {
+  return Array.isArray(value) ? value : invalid(path, "expected an array");
+}
+function text(value, path) {
+  return typeof value === "string" && value.trim() ? value : invalid(path, "expected a nonempty string");
+}
+function choice(value, options, path) {
+  return options.find((option) => option === value) ?? invalid(path, `expected ${options.join("|")}`);
+}
+function one(items, path) {
+  if (items.length !== 1)
+    invalid(path, items.length ? "ambiguous target" : "unknown target");
+  return items[0];
+}
+function newId(value, path) {
+  return slugify(value, "") === value ? value : invalid(path, "expected a stable lowercase slug (max 64)");
+}
+function number(value, min, max, step, path) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max || step && value % step !== 0) {
+    invalid(path, `expected ${min}..${max}${step ? ` in steps of ${step}` : ""}`);
+  }
+  return value;
+}
+function color(value, path) {
+  return isValidHexColor(value) && value === value.trim() ? value : invalid(path, "expected #RRGGBB");
+}
+function floor(value, scale, path) {
+  return number(value, scale === "local" ? -10 : 0, scale === "local" ? 40 : 0, 1, path);
+}
+function newPin(raw, path) {
+  const row = object(raw, ["id", "name", "x", "y", "note", "color", "isPlayer", "presence"], path);
+  const pin = {
+    id: newId(text(row.id, `${path}.id`), `${path}.id`),
+    name: text(row.name, `${path}.name`),
+    x: "x" in row ? number(row.x, 0, 1, 0, `${path}.x`) : 0.5,
+    y: "y" in row ? number(row.y, 0, 1, 0, `${path}.y`) : 0.5
+  };
+  if ("note" in row)
+    pin.note = text(row.note, `${path}.note`);
+  if ("color" in row)
+    pin.color = color(row.color, `${path}.color`);
+  if ("isPlayer" in row) {
+    if (typeof row.isPlayer !== "boolean")
+      invalid(`${path}.isPlayer`, "expected a boolean");
+    pin.isPlayer = row.isPlayer;
+  }
+  if ("presence" in row) {
+    pin.presence = choice(row.presence, PRESENCE, `${path}.presence`);
+    if (pin.isPlayer && pin.presence !== "confirmed")
+      invalid(path, "player location cannot be simulated");
+  }
+  return pin;
+}
+function newTile(id, name, scale, i) {
+  const size = scale === "local" ? 10 : 15;
+  return {
+    id,
+    name,
+    kind: scale === "local" ? "room" : scale === "region" ? "district" : "region",
+    status: "known",
+    x: i % 4 * 15 - 30,
+    y: Math.min(120, Math.floor(i / 4) * 15 - 30),
+    w: size,
+    h: size,
+    floor: 0,
+    summary: "",
+    sizeLabel: "",
+    features: [],
+    connections: [],
+    pins: []
+  };
+}
+function pointAt(focus, id, path) {
+  if (focus.id !== undefined && focus.id !== id)
+    invalid(path, `conflicting current tiles: ${focus.id}, ${id}`);
+  focus.id = id;
+}
+function editTile(row, old, id, scale, i, path) {
+  const tile = old ? { ...old } : newTile(newId(id, `${path}.id`), text(row.name, `${path}.name`), scale, i);
+  for (const key of ["name", "summary", "sizeLabel"])
+    if (key in row)
+      tile[key] = text(row[key], `${path}.${key}`);
+  for (const key of ["x", "y"])
+    if (key in row)
+      tile[key] = number(row[key], -120, 120, 5, `${path}.${key}`);
+  for (const key of ["w", "h"])
+    if (key in row)
+      tile[key] = number(row[key], 5, 60, 5, `${path}.${key}`);
+  if ("color" in row)
+    tile.color = color(row.color, `${path}.color`);
+  if ("basis" in row) {
+    if (old && old.basis !== "charted")
+      invalid(`${path}.basis`, "cannot reclassify saved geometry");
+    tile.basis = choice(row.basis, ["charted"], `${path}.basis`);
+  }
+  if ("kind" in row)
+    tile.kind = choice(row.kind, KINDS, `${path}.kind`);
+  if ("status" in row)
+    tile.status = choice(row.status, STATUSES, `${path}.status`);
+  if ("floor" in row)
+    tile.floor = floor(row.floor, scale, `${path}.floor`);
+  for (const [key, addKey] of [["features", "addFeatures"], ["connections", "addConnections"], ["pins", "addPins"]]) {
+    const field = old ? addKey : key;
+    const forbidden = old ? key : addKey;
+    if (forbidden in row)
+      invalid(`${path}.${forbidden}`, `use ${field} on ${old ? "an existing" : "a new"} tile`);
+    if (!(field in row))
+      continue;
+    const values = list(row[field], `${path}.${field}`);
+    if (key === "pins")
+      tile.pins = tile.pins.concat(Array.from(values, (v, j) => newPin(v, `${path}.${field}[${j}]`)));
+    else {
+      const seen = new Set(tile[key]);
+      tile[key] = tile[key].concat(Array.from(values, (v, j) => {
+        const value = text(v, `${path}.${field}[${j}]`);
+        if (seen.has(value))
+          invalid(`${path}.${field}`, `duplicate value: ${value}`);
+        seen.add(value);
+        return value;
+      }));
+    }
+  }
+  return tile;
+}
+function roadKey(a, b) {
+  return JSON.stringify(a < b ? [a, b] : [b, a]);
+}
+function editLayer(old, raw, scale, focus) {
+  const path = `mapPatch.${scale}`;
+  const patch = object(raw, ["id", "name", "currentTileId", "activeFloor", "tiles", "roads"], path);
+  const id = "id" in patch ? text(patch.id, `${path}.id`) : old.id;
+  const fresh = id !== old.id;
+  const base = fresh ? { ...emptyLayer(scale), id: newId(id, `${path}.id`) } : old;
+  const name = fresh || "name" in patch ? text(patch.name, `${path}.name`) : base.name;
+  if ("currentTileId" in patch)
+    pointAt(focus, text(patch.currentTileId, `${path}.currentTileId`), path);
+  if ("activeFloor" in patch)
+    focus.activeFloor = floor(patch.activeFloor, scale, `${path}.activeFloor`);
+  const tiles = base.tiles.slice(), roads = base.roads.slice();
+  const touched = new Set, pinIds = new Set(tiles.flatMap((tile) => tile.pins.map((p) => p.id)));
+  const links = [];
+  const rows = "tiles" in patch ? list(patch.tiles, `${path}.tiles`) : [];
+  if (fresh && !rows.length)
+    invalid(path, "a new map needs named tiles");
+  for (const [i, rawTile] of rows.entries()) {
+    const p = `${path}.tiles[${i}]`;
+    const row = object(rawTile, [...TILE_FIELDS, "features", "pins", "connections", "addFeatures", "addPins", "addConnections"], p);
+    const tileId = text(row.id, `${p}.id`);
+    if (touched.has(tileId))
+      invalid(p, `duplicate tile patch: ${tileId}`);
+    touched.add(tileId);
+    const matches = tiles.filter((t) => t.id === tileId);
+    const before = matches.length ? one(matches, `${p}.id (${tileId})`) : undefined;
+    const tile = editTile(row, before, tileId, scale, tiles.length, p);
+    if (before)
+      tiles[tiles.indexOf(before)] = tile;
+    else
+      tiles.push(tile);
+    for (const pin of tile.pins.slice(before?.pins.length ?? 0)) {
+      if (pinIds.has(pin.id))
+        invalid(p, `pin id already on this map: ${pin.id}; use movePins to move it`);
+      pinIds.add(pin.id);
+      if (pin.isPlayer)
+        pointAt(focus, tile.id, p);
+    }
+    for (const to of tile.connections.slice(before?.connections.length ?? 0))
+      links.push({ from: tile.id, to });
+    if ("status" in row) {
+      focus.statuses.set(tile.id, tile.status);
+      if (tile.status === "current")
+        pointAt(focus, tile.id, p);
+    }
+    if ("floor" in row && tile.id === base.currentTileId)
+      focus.refloor = true;
+  }
+  const roadPatches = "roads" in patch ? list(patch.roads, `${path}.roads`) : [];
+  const touchedRoads = new Set;
+  function upsertRoad(from, to, row, p, implied) {
+    if (from === to)
+      invalid(p, "a route needs two different tile IDs");
+    for (const id of [from, to])
+      one(tiles.filter((t) => t.id === id), `${p} (${id})`);
+    const key = roadKey(from, to);
+    const matches = roads.filter((r) => roadKey(r.from, r.to) === key);
+    const before = matches.length ? one(matches, `${p} (${from}, ${to})`) : undefined;
+    if (implied && before)
+      return;
+    if (!implied && touchedRoads.has(key))
+      invalid(p, `duplicate road patch: ${from}, ${to}`);
+    touchedRoads.add(key);
+    const road = before ? { ...before } : { from, to, kind: scale === "local" ? "door" : "road" };
+    if ("kind" in row)
+      road.kind = choice(row.kind, ROADS, `${p}.kind`);
+    if ("basis" in row) {
+      if (before && before.basis !== "charted")
+        invalid(`${p}.basis`, "cannot reclassify a saved route");
+      road.basis = choice(row.basis, ["charted"], `${p}.basis`);
+    }
+    if ("label" in row)
+      road.label = text(row.label, `${p}.label`);
+    if (before)
+      roads[roads.indexOf(before)] = road;
+    else
+      roads.push(road);
+  }
+  for (const [i, rawRoad] of roadPatches.entries()) {
+    const p = `${path}.roads[${i}]`;
+    const row = object(rawRoad, ["from", "to", "kind", "label", "basis"], p);
+    upsertRoad(text(row.from, `${p}.from`), text(row.to, `${p}.to`), row, p, false);
+  }
+  for (const { from, to } of links)
+    upsertRoad(from, to, {}, `${path}.connections`, true);
+  if (tiles.length > base.tiles.length) {
+    const placed = resolveOverlaps(tiles, new Set(base.tiles.map((t) => t.id)));
+    for (let i = base.tiles.length;i < tiles.length; i++)
+      tiles[i] = placed[i];
+  }
+  return { ...base, name, tiles, roads };
+}
+function movePin(layer, move, moved, path, focus) {
+  const id = "pinId" in move ? text(move.pinId, `${path}.pinId`) : undefined;
+  const name = "name" in move ? text(move.name, `${path}.name`) : undefined;
+  if (!id && !name)
+    invalid(path, "supply name or pinId");
+  const toId = text(move.toTile, `${path}.toTile`);
+  const to = one(layer.tiles.filter((t) => t.id === toId), `${path}.toTile (${toId})`);
+  const matches = [];
+  for (const tile of layer.tiles)
+    for (const pin of tile.pins) {
+      if ((!id || pin.id === id) && (!name || pin.name === name))
+        matches.push({ tile, pin });
+    }
+  const { tile: from, pin } = one(matches, `${path} (${id ?? name})`);
+  if (moved.has(pin))
+    invalid(path, "two moves for the same pin");
+  moved.add(pin);
+  if (pin.isPlayer)
+    pointAt(focus, to.id, path);
+  const presence = "presence" in move ? choice(move.presence, PRESENCE, `${path}.presence`) : pin.presence;
+  if (pin.isPlayer && presence && presence !== "confirmed")
+    invalid(path, "player location cannot be simulated");
+  const nextPin = presence === pin.presence ? pin : { ...pin, presence };
+  if (from === to)
+    return nextPin === pin ? layer : { ...layer, tiles: layer.tiles.map((tile) => tile === to ? { ...tile, pins: tile.pins.map((p) => p === pin ? nextPin : p) } : tile) };
+  const tiles = layer.tiles.map((tile) => {
+    if (tile === to)
+      return { ...to, pins: [...to.pins, nextPin], status: pin.isPlayer ? "current" : to.status };
+    if (tile === from)
+      return {
+        ...from,
+        pins: from.pins.filter((p) => p !== pin),
+        status: pin.isPlayer && from.status === "current" ? "visited" : from.status
+      };
+    return tile;
+  });
+  return pin.isPlayer ? { ...layer, tiles, currentTileId: to.id, activeFloor: layer.scale === "local" ? to.floor : 0 } : { ...layer, tiles };
+}
+function applyAnalyzeMap(previous, mapPatch) {
+  const patch = object(mapPatch, [...SCALES, "movePins", "localZones"], "mapPatch");
+  if (!Object.keys(patch).length)
+    return previous;
+  const withZones = Object.hasOwn(patch, "localZones") ? addChartedZones(previous, patch.localZones, (base, raw) => editLayer(base, raw, "local", { statuses: new Map })) : previous;
+  let activated = chooseLocalZone(withZones, patch.local);
+  const maps = { ...activated.maps };
+  const makeFocus = () => ({ statuses: new Map });
+  const focus = { local: makeFocus(), region: makeFocus(), world: makeFocus() };
+  if (activated !== withZones) {
+    const arrival = object(patch.local, ["id", "currentTileId", "activeFloor"], "mapPatch.local (reuse the saved layout)");
+    if (!Object.hasOwn(arrival, "currentTileId"))
+      invalid("mapPatch.local.currentTileId", "required on entering a charted zone");
+  }
+  for (const scale of SCALES)
+    if (Object.hasOwn(patch, scale))
+      maps[scale] = editLayer(maps[scale], patch[scale], scale, focus[scale]);
+  const reusedZone = activated !== withZones;
+  if (!reusedZone && maps.local.id !== withZones.maps.local.id && withZones.maps.local.tiles.length) {
+    activated = { ...activated, chartedZones: archiveLocalZone(withZones.maps.local, withZones.chartedZones ?? []) };
+  }
+  if (maps.local.id !== previous.maps.local.id && (reusedZone || focus.local.id)) {
+    const player = withZones.maps.local.tiles.flatMap((t) => t.pins).find((p) => p.isPlayer);
+    const destination = focus.local.id ?? maps.local.currentTileId;
+    if (!destination)
+      invalid("mapPatch.local.currentTileId", "required on entering a charted zone");
+    if (player && !maps.local.tiles.some((t) => t.pins.some((p) => p.isPlayer))) {
+      if (maps.local.tiles.some((t) => t.pins.some((p) => p.id === player.id)))
+        invalid("mapPatch.local", "player pin ID conflicts with an NPC");
+      maps.local = { ...maps.local, tiles: maps.local.tiles.map((t) => t.id === destination ? { ...t, pins: [...t.pins, player] } : t) };
+    }
+  }
+  const moved = { local: new Set, region: new Set, world: new Set };
+  const moves = Object.hasOwn(patch, "movePins") ? list(patch.movePins, "mapPatch.movePins") : [];
+  for (const [i, raw] of moves.entries()) {
+    const path = `mapPatch.movePins[${i}]`;
+    const move = object(raw, MOVE_FIELDS, path);
+    const scale = choice(move.scale, SCALES, `${path}.scale`);
+    maps[scale] = movePin(maps[scale], move, moved[scale], path, focus[scale]);
+  }
+  for (const scale of SCALES) {
+    const f = focus[scale], layer = maps[scale];
+    if (layer === previous.maps[scale])
+      continue;
+    const id = f.id ?? layer.currentTileId;
+    if (id === null) {
+      if (f.activeFloor !== undefined)
+        maps[scale] = { ...layer, activeFloor: f.activeFloor };
+      continue;
+    }
+    const current = one(layer.tiles.filter((t) => t.id === id), `mapPatch.${scale}.currentTileId`);
+    if (f.id !== undefined || f.refloor || f.activeFloor !== undefined || f.statuses.has(id)) {
+      const activeFloor = scale === "local" ? current.floor : 0;
+      if (f.activeFloor !== undefined && f.activeFloor !== activeFloor || f.statuses.has(id) && f.statuses.get(id) !== "current")
+        invalid(`mapPatch.${scale}`, "conflicting current tile status/floor");
+      if (layer.tiles.some((t) => t.pins.some((p) => p.isPlayer) && t.id !== id))
+        invalid(`mapPatch.${scale}`, "current tile conflicts with player pin; move the pin instead");
+      maps[scale] = { ...layer, currentTileId: id, activeFloor, tiles: layer.tiles.map((t) => t.id === id && t.status !== "current" ? { ...t, status: "current" } : t.id !== id && t.status === "current" ? { ...t, status: "visited" } : t) };
+    }
+  }
+  return activated !== previous || SCALES.some((scale) => maps[scale] !== previous.maps[scale]) ? { ...activated, maps } : previous;
+}
+
 // src/map-delta.ts
-function object(value) {
+function object2(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 function applyMapDelta(previous, delta) {
-  const maps = object(delta);
+  const maps = object2(delta);
   if (!maps)
     return previous;
   const next = { ...previous, maps: { ...previous.maps } };
   for (const scale of ["local", "region", "world"]) {
-    const patch = object(maps[scale]);
+    const patch = object2(maps[scale]);
     if (!patch)
       continue;
     const old = previous.maps[scale];
@@ -1918,7 +2332,7 @@ function applyMapDelta(previous, delta) {
     const oldTiles = sameMap ? old.tiles : [];
     const merged = oldTiles.map((t) => ({ ...t }));
     for (const item of rows) {
-      const row = object(item);
+      const row = object2(item);
       if (!row || typeof row.id !== "string" || !row.id)
         throw new Error(`Invalid ${scale} tile patch`);
       const index = merged.findIndex((t) => t.id === row.id);
@@ -1934,7 +2348,7 @@ function applyMapDelta(previous, delta) {
       throw new Error(`New ${scale} map has no tiles`);
     const roads = sameMap ? old.roads.map((road) => ({ ...road })) : [];
     for (const item of Array.isArray(patch.roads) ? patch.roads : []) {
-      const road = object(item);
+      const road = object2(item);
       if (!road || typeof road.from !== "string" || typeof road.to !== "string" || !road.from || !road.to || road.from === road.to) {
         throw new Error(`Invalid ${scale} road patch`);
       }
@@ -1952,7 +2366,7 @@ function applyMapDelta(previous, delta) {
     };
     next.maps[scale] = sanitizeLayer(raw, scale, sameMap ? old : undefined);
   }
-  return next;
+  return Object.hasOwn(maps, "localZones") ? applyAnalyzeMap(next, { localZones: maps.localZones }) : next;
 }
 
 // src/map-identity.ts
@@ -2050,7 +2464,7 @@ Work in this order; do not output the checklist or reasoning:
 
 ${CAST_THOUGHTS_RULES}
 
-3. Build maps only after state is accounted for. Use a consistent identity across locations and map layers. At region and world scale, retain earlier visited hubs and confirmed routes even when the latest scene is elsewhere. Preserve closures and relocations; don't invent connections between places just because both were mentioned. Draw the active local area only, and retain durable facts about other visited local areas in locations. Distinguish visited, reliably known, and rumored places; omit hidden and speculative geometry. Prioritize key hubs and traversable links over incidental detail.
+3. Build maps only after state is accounted for. Use a consistent identity across locations and map layers. At region and world scale, retain earlier visited hubs and confirmed routes even when the latest scene is elsewhere. Preserve closures and relocations; don't invent connections between places just because both were mentioned. Chart ahead: build a usable, stable regional skeleton from setting lore even when places have not appeared in the transcript. Cover the recognizable districts, outskirts and major connectors (for a Night City campaign, the named districts and Badlands) without claiming the player traveled there. Fill the active local site as a complete playable floor plan: entrances, lobbies, corridors, stairs/elevators, known units and ordinary ancillary spaces. Save other established or likely next sites with distinct IDs in mapPatch.localZones; the player's known home is a priority even if off-screen. A connected schematic is enough; do not enumerate every private unit. Ground names and geography in setting and branch lore first, then fill ordinary missing topology with basis:"charted". No secret rooms, invented narrative events, or false claims of access. Put eligible cast at supported named places at the most precise justified scale, regardless of whether the player met them; for each NPC pin specify presence:"confirmed", "last_known", or "simulated". Unknown means no pin; never make up an exact room for a district-level lead.
 4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Close each tiles or roads array with ] before closing its layer object with }. Omit empty optional fields. Do not include the procedure, an audit, or a second answer.
 
 State sections in order: ${STATE_SECTIONS.join(", ")}.
@@ -2085,7 +2499,9 @@ Map geometry rules (REQUIRED for readable maps):
 - Coordinates (x, y, w, h) MUST be multiples of 5 on a 2D plane (+X east, +Y south), centered near (0, 0). NEVER use tiny 1-4 unit sizes.
 - Vary tile w and h by importance and scale so maps look organic and labels fit: local rooms/stalls 10-25 (hallways 5-10 wide, plazas/halls 20-30); region/world districts & realms 15-35 (major capitals/heartlands wider than borderlands/passes).
 - Pack areas that are established to touch so they share exact edges (e.g. A.x + A.w === B.x). Keep distant or unlinked hubs distinct. Where coordinates are not established, use schematic placement without asserting exact distances or directions in text.
-- Every new tile needs id, name, kind, status, x, y, w, h, sizeLabel (e.g. "15 m", "2 km", "400 km"), summary, features, color (muted hex on region/world), and pins (player pin with isPlayer:true on current local/region/world tile, plus known NPC pins). Unknown or hidden details must not be disclosed as fact.
+- Every new tile needs id, name, kind, status, x, y, w, h, sizeLabel (e.g. "15 m", "2 km", "400 km"), summary, features, color (muted hex on region/world), and pins (player pin with isPlayer:true on the current tile where placed, never on inactive plans, plus supported NPC pins). Unknown or hidden details must not be disclosed as fact.
+
+Map provenance: new schematic tiles and routes use basis:"charted" (stays fixed once saved, not proof of exploration); keep unvisited interiors unexplored. localZones is an optional array of complete inactive local layer plans: {id,name,tiles,roads}, stable slug IDs, connected routes, no currentTileId or player pin. Max 20 total, target 1\u20133 relevant additional sites. For a large cast use region/world pins for supported broad whereabouts; do not copy everyone into the active local scene.
 
 Current saved state (reference only):
 ${renderStateForPrompt(state) || "(no existing state)"}
@@ -2107,310 +2523,9 @@ function extractUnifiedDelta(raw) {
     if (!STATE_SECTIONS.some((section) => section === key))
       throw new Error(`Unknown state section: ${key}`);
   for (const key of Object.keys(result.mapPatch))
-    if (!["local", "region", "world"].includes(key))
+    if (!["local", "region", "world", "localZones"].includes(key))
       throw new Error(`Unknown map scale: ${key}`);
   return { statePatch: result.statePatch, mapPatch: result.mapPatch };
-}
-
-// src/analyze-map.ts
-var KINDS = ["room", "hallway", "street", "shop", "landmark", "settlement", "district", "region", "kingdom", "mountain", "water", "forest", "desert", "marsh", "ruin", "exit", "other"];
-var STATUSES = ["current", "visited", "known", "rumored", "locked", "unexplored"];
-var ROADS = ["road", "path", "door", "stairs", "transit", "sea_route"];
-var TILE_FIELDS = ["id", "name", "kind", "status", "x", "y", "w", "h", "floor", "sizeLabel", "color", "summary"];
-var MOVE_FIELDS = ["scale", "name", "pinId", "toTile"];
-var ANALYZE_MAP_FORMAT = `Read atlas.maps[scale]: .id is the active map; .tiles[].id identifies a tile; .tiles[].pins[] gives its occupants (id, name, isPlayer); .roads[] uses endpoint tile IDs. Use exact saved IDs/names, not display labels for tile IDs.
-Write mapPatch:{} for no map change. Only keys: movePins, local, region, world. For a tile crossing use {"movePins":[{"scale":"local","name":"Kris Lyons","toTile":"stable_id"}]}. One move per saved pin per scale; pinId may replace or disambiguate name. toTile may be added in this patch. Never rebuild pins or move other scales by inference. Player moves set currentTileId, activeFloor and tile status automatically.
-Each scale is a sparse {id?,name?,currentTileId?,activeFloor?,tiles?:[tile],roads?:[road]}. Omit id or reuse it for the active map. A different id starts a new map: give its name and at least one named tile. New IDs are lowercase underscore slugs (max 64); never rename IDs. Missing fields/rows stay. No deletes, nulls or replacements.
-Tile: {id,name?,kind?,status?,x?,y?,w?,h?,floor?,sizeLabel?,color?,summary?}; new tiles require name. x,y = multiples of 5 in -120..120, w,h = 5..60 by 5; local floor integer -10..40, otherwise 0. kind: ${KINDS.join("|")}; status: ${STATUSES.join("|")}. New tile only: features:[text], connections:[tileId], pins:[pin]. Existing tile additions only: addFeatures, addConnections, addPins (same array types). Pin: {id,name,x?,y?,note?,color?,isPlayer?}; x,y in 0..1, isPlayer boolean; colors #RRGGBB. Road: {from,to,kind?,label?}; upsert by distinct unordered tile IDs, kind: ${ROADS.join("|")}. Reference only tiles on the resulting map. Omit unchanged geometry.`;
-function invalid(path, reason) {
-  throw new Error(`${path}: ${reason}`);
-}
-function object2(value, keys, path) {
-  if (!value || typeof value !== "object" || ![null, Object.prototype].includes(Object.getPrototypeOf(value))) {
-    invalid(path, "expected a JSON object");
-  }
-  for (const key of Object.keys(value))
-    if (!keys.includes(key))
-      invalid(`${path}.${key}`, "unsupported field");
-  return value;
-}
-function list(value, path) {
-  return Array.isArray(value) ? value : invalid(path, "expected an array");
-}
-function text(value, path) {
-  return typeof value === "string" && value.trim() ? value : invalid(path, "expected a nonempty string");
-}
-function choice(value, options, path) {
-  return options.find((option) => option === value) ?? invalid(path, `expected ${options.join("|")}`);
-}
-function one(items, path) {
-  if (items.length !== 1)
-    invalid(path, items.length ? "ambiguous target" : "unknown target");
-  return items[0];
-}
-function newId(value, path) {
-  return slugify(value, "") === value ? value : invalid(path, "expected a stable lowercase slug (max 64)");
-}
-function number(value, min, max, step, path) {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max || step && value % step !== 0) {
-    invalid(path, `expected ${min}..${max}${step ? ` in steps of ${step}` : ""}`);
-  }
-  return value;
-}
-function color(value, path) {
-  return isValidHexColor(value) && value === value.trim() ? value : invalid(path, "expected #RRGGBB");
-}
-function floor(value, scale, path) {
-  return number(value, scale === "local" ? -10 : 0, scale === "local" ? 40 : 0, 1, path);
-}
-function newPin(raw, path) {
-  const row = object2(raw, ["id", "name", "x", "y", "note", "color", "isPlayer"], path);
-  const pin = {
-    id: newId(text(row.id, `${path}.id`), `${path}.id`),
-    name: text(row.name, `${path}.name`),
-    x: "x" in row ? number(row.x, 0, 1, 0, `${path}.x`) : 0.5,
-    y: "y" in row ? number(row.y, 0, 1, 0, `${path}.y`) : 0.5
-  };
-  if ("note" in row)
-    pin.note = text(row.note, `${path}.note`);
-  if ("color" in row)
-    pin.color = color(row.color, `${path}.color`);
-  if ("isPlayer" in row) {
-    if (typeof row.isPlayer !== "boolean")
-      invalid(`${path}.isPlayer`, "expected a boolean");
-    pin.isPlayer = row.isPlayer;
-  }
-  return pin;
-}
-function newTile(id, name, scale, i) {
-  const size = scale === "local" ? 10 : 15;
-  return {
-    id,
-    name,
-    kind: scale === "local" ? "room" : scale === "region" ? "district" : "region",
-    status: "known",
-    x: i % 4 * 15 - 30,
-    y: Math.min(120, Math.floor(i / 4) * 15 - 30),
-    w: size,
-    h: size,
-    floor: 0,
-    summary: "",
-    sizeLabel: "",
-    features: [],
-    connections: [],
-    pins: []
-  };
-}
-function pointAt(focus, id, path) {
-  if (focus.id !== undefined && focus.id !== id)
-    invalid(path, `conflicting current tiles: ${focus.id}, ${id}`);
-  focus.id = id;
-}
-function editTile(row, old, id, scale, i, path) {
-  const tile = old ? { ...old } : newTile(newId(id, `${path}.id`), text(row.name, `${path}.name`), scale, i);
-  for (const key of ["name", "summary", "sizeLabel"])
-    if (key in row)
-      tile[key] = text(row[key], `${path}.${key}`);
-  for (const key of ["x", "y"])
-    if (key in row)
-      tile[key] = number(row[key], -120, 120, 5, `${path}.${key}`);
-  for (const key of ["w", "h"])
-    if (key in row)
-      tile[key] = number(row[key], 5, 60, 5, `${path}.${key}`);
-  if ("color" in row)
-    tile.color = color(row.color, `${path}.color`);
-  if ("kind" in row)
-    tile.kind = choice(row.kind, KINDS, `${path}.kind`);
-  if ("status" in row)
-    tile.status = choice(row.status, STATUSES, `${path}.status`);
-  if ("floor" in row)
-    tile.floor = floor(row.floor, scale, `${path}.floor`);
-  for (const [key, addKey] of [["features", "addFeatures"], ["connections", "addConnections"], ["pins", "addPins"]]) {
-    const field = old ? addKey : key;
-    const forbidden = old ? key : addKey;
-    if (forbidden in row)
-      invalid(`${path}.${forbidden}`, `use ${field} on ${old ? "an existing" : "a new"} tile`);
-    if (!(field in row))
-      continue;
-    const values = list(row[field], `${path}.${field}`);
-    if (key === "pins")
-      tile.pins = tile.pins.concat(Array.from(values, (v, j) => newPin(v, `${path}.${field}[${j}]`)));
-    else {
-      const seen = new Set(tile[key]);
-      tile[key] = tile[key].concat(Array.from(values, (v, j) => {
-        const value = text(v, `${path}.${field}[${j}]`);
-        if (seen.has(value))
-          invalid(`${path}.${field}`, `duplicate value: ${value}`);
-        seen.add(value);
-        return value;
-      }));
-    }
-  }
-  return tile;
-}
-function roadKey(a, b) {
-  return JSON.stringify(a < b ? [a, b] : [b, a]);
-}
-function editLayer(old, raw, scale, focus) {
-  const path = `mapPatch.${scale}`;
-  const patch = object2(raw, ["id", "name", "currentTileId", "activeFloor", "tiles", "roads"], path);
-  const id = "id" in patch ? text(patch.id, `${path}.id`) : old.id;
-  const fresh = id !== old.id;
-  const base = fresh ? { ...emptyLayer(scale), id: newId(id, `${path}.id`) } : old;
-  const name = fresh || "name" in patch ? text(patch.name, `${path}.name`) : base.name;
-  if ("currentTileId" in patch)
-    pointAt(focus, text(patch.currentTileId, `${path}.currentTileId`), path);
-  if ("activeFloor" in patch)
-    focus.activeFloor = floor(patch.activeFloor, scale, `${path}.activeFloor`);
-  const tiles = base.tiles.slice(), roads = base.roads.slice();
-  const touched = new Set, pinIds = new Set(tiles.flatMap((tile) => tile.pins.map((p) => p.id)));
-  const links = [];
-  const rows = "tiles" in patch ? list(patch.tiles, `${path}.tiles`) : [];
-  if (fresh && !rows.length)
-    invalid(path, "a new map needs named tiles");
-  for (const [i, rawTile] of rows.entries()) {
-    const p = `${path}.tiles[${i}]`;
-    const row = object2(rawTile, [...TILE_FIELDS, "features", "pins", "connections", "addFeatures", "addPins", "addConnections"], p);
-    const tileId = text(row.id, `${p}.id`);
-    if (touched.has(tileId))
-      invalid(p, `duplicate tile patch: ${tileId}`);
-    touched.add(tileId);
-    const matches = tiles.filter((t) => t.id === tileId);
-    const before = matches.length ? one(matches, `${p}.id (${tileId})`) : undefined;
-    const tile = editTile(row, before, tileId, scale, tiles.length, p);
-    if (before)
-      tiles[tiles.indexOf(before)] = tile;
-    else
-      tiles.push(tile);
-    for (const pin of tile.pins.slice(before?.pins.length ?? 0)) {
-      if (pinIds.has(pin.id))
-        invalid(p, `pin id already on this map: ${pin.id}; use movePins to move it`);
-      pinIds.add(pin.id);
-      if (pin.isPlayer)
-        pointAt(focus, tile.id, p);
-    }
-    for (const to of tile.connections.slice(before?.connections.length ?? 0))
-      links.push({ from: tile.id, to });
-    if ("status" in row) {
-      focus.statuses.set(tile.id, tile.status);
-      if (tile.status === "current")
-        pointAt(focus, tile.id, p);
-    }
-    if ("floor" in row && tile.id === base.currentTileId)
-      focus.refloor = true;
-  }
-  const roadPatches = "roads" in patch ? list(patch.roads, `${path}.roads`) : [];
-  const touchedRoads = new Set;
-  function upsertRoad(from, to, row, p, implied) {
-    if (from === to)
-      invalid(p, "a route needs two different tile IDs");
-    for (const id of [from, to])
-      one(tiles.filter((t) => t.id === id), `${p} (${id})`);
-    const key = roadKey(from, to);
-    const matches = roads.filter((r) => roadKey(r.from, r.to) === key);
-    const before = matches.length ? one(matches, `${p} (${from}, ${to})`) : undefined;
-    if (implied && before)
-      return;
-    if (!implied && touchedRoads.has(key))
-      invalid(p, `duplicate road patch: ${from}, ${to}`);
-    touchedRoads.add(key);
-    const road = before ? { ...before } : { from, to, kind: scale === "local" ? "door" : "road" };
-    if ("kind" in row)
-      road.kind = choice(row.kind, ROADS, `${p}.kind`);
-    if ("label" in row)
-      road.label = text(row.label, `${p}.label`);
-    if (before)
-      roads[roads.indexOf(before)] = road;
-    else
-      roads.push(road);
-  }
-  for (const [i, rawRoad] of roadPatches.entries()) {
-    const p = `${path}.roads[${i}]`;
-    const row = object2(rawRoad, ["from", "to", "kind", "label"], p);
-    upsertRoad(text(row.from, `${p}.from`), text(row.to, `${p}.to`), row, p, false);
-  }
-  for (const { from, to } of links)
-    upsertRoad(from, to, {}, `${path}.connections`, true);
-  if (tiles.length > base.tiles.length) {
-    const placed = resolveOverlaps(tiles, new Set(base.tiles.map((t) => t.id)));
-    for (let i = base.tiles.length;i < tiles.length; i++)
-      tiles[i] = placed[i];
-  }
-  return { ...base, name, tiles, roads };
-}
-function movePin(layer, move, moved, path, focus) {
-  const id = "pinId" in move ? text(move.pinId, `${path}.pinId`) : undefined;
-  const name = "name" in move ? text(move.name, `${path}.name`) : undefined;
-  if (!id && !name)
-    invalid(path, "supply name or pinId");
-  const toId = text(move.toTile, `${path}.toTile`);
-  const to = one(layer.tiles.filter((t) => t.id === toId), `${path}.toTile (${toId})`);
-  const matches = [];
-  for (const tile of layer.tiles)
-    for (const pin of tile.pins) {
-      if ((!id || pin.id === id) && (!name || pin.name === name))
-        matches.push({ tile, pin });
-    }
-  const { tile: from, pin } = one(matches, `${path} (${id ?? name})`);
-  if (moved.has(pin))
-    invalid(path, "two moves for the same pin");
-  moved.add(pin);
-  if (pin.isPlayer)
-    pointAt(focus, to.id, path);
-  if (from === to)
-    return layer;
-  const tiles = layer.tiles.map((tile) => {
-    if (tile === to)
-      return { ...to, pins: [...to.pins, pin], status: pin.isPlayer ? "current" : to.status };
-    if (tile === from)
-      return {
-        ...from,
-        pins: from.pins.filter((p) => p !== pin),
-        status: pin.isPlayer && from.status === "current" ? "visited" : from.status
-      };
-    return tile;
-  });
-  return pin.isPlayer ? { ...layer, tiles, currentTileId: to.id, activeFloor: layer.scale === "local" ? to.floor : 0 } : { ...layer, tiles };
-}
-function applyAnalyzeMap(previous, mapPatch) {
-  const patch = object2(mapPatch, [...SCALES, "movePins"], "mapPatch");
-  if (!Object.keys(patch).length)
-    return previous;
-  const maps = { ...previous.maps };
-  const makeFocus = () => ({ statuses: new Map });
-  const focus = { local: makeFocus(), region: makeFocus(), world: makeFocus() };
-  for (const scale of SCALES)
-    if (Object.hasOwn(patch, scale))
-      maps[scale] = editLayer(maps[scale], patch[scale], scale, focus[scale]);
-  const moved = { local: new Set, region: new Set, world: new Set };
-  const moves = Object.hasOwn(patch, "movePins") ? list(patch.movePins, "mapPatch.movePins") : [];
-  for (const [i, raw] of moves.entries()) {
-    const path = `mapPatch.movePins[${i}]`;
-    const move = object2(raw, MOVE_FIELDS, path);
-    const scale = choice(move.scale, SCALES, `${path}.scale`);
-    maps[scale] = movePin(maps[scale], move, moved[scale], path, focus[scale]);
-  }
-  for (const scale of SCALES) {
-    const f = focus[scale], layer = maps[scale];
-    if (layer === previous.maps[scale])
-      continue;
-    const id = f.id ?? layer.currentTileId;
-    if (id === null) {
-      if (f.activeFloor !== undefined)
-        maps[scale] = { ...layer, activeFloor: f.activeFloor };
-      continue;
-    }
-    const current = one(layer.tiles.filter((t) => t.id === id), `mapPatch.${scale}.currentTileId`);
-    if (f.id !== undefined || f.refloor || f.activeFloor !== undefined || f.statuses.has(id)) {
-      const activeFloor = scale === "local" ? current.floor : 0;
-      if (f.activeFloor !== undefined && f.activeFloor !== activeFloor || f.statuses.has(id) && f.statuses.get(id) !== "current")
-        invalid(`mapPatch.${scale}`, "conflicting current tile status/floor");
-      if (layer.tiles.some((t) => t.pins.some((p) => p.isPlayer) && t.id !== id))
-        invalid(`mapPatch.${scale}`, "current tile conflicts with player pin; move the pin instead");
-      maps[scale] = { ...layer, currentTileId: id, activeFloor, tiles: layer.tiles.map((t) => t.id === id && t.status !== "current" ? { ...t, status: "current" } : t.id !== id && t.status === "current" ? { ...t, status: "visited" } : t) };
-    }
-  }
-  return SCALES.some((scale) => maps[scale] !== previous.maps[scale]) ? { ...previous, maps } : previous;
 }
 
 // src/analyze-turn.ts
@@ -2428,7 +2543,7 @@ Patch only meaningful changes and missing cast/interview fields. Review the rest
 - People and knowledge: change lasting profiles or meaningful realizations only; append new durable facts to the actual witnesses only. Don't spread private information.
 - Bonds and reputation: compare lasting changes in treatment, shared bonds or collective standing only. Don't mirror one-sided reactions or add routine score drift.
 - Plot and continuity: update only affected locations, objectives, arcs, setups/payoffs, actionable leads and durable notes. No compulsory notebook, vent, or other entries. No Ledger edits, rewards or activations.
-3. Gate map work. Did an actual outcome change tile occupancy, map topology, or a durable mapped fact? If no, set mapPatch:{} and skip the map grammar. Do not inspect map tiles, pins, roads or coordinates. In-room movement, an unchanged location mention, shifts in time/weather, injuries and dialogue do not by themselves qualify. If occupancy changed, check only the implicated scale and actor; for a known destination use movePins and stop unless a separate outcome requires another edit. If the turn establishes a genuinely new tile or changed route/feature, patch only that part and its affected connections; calculate coordinates only when the change needs geometry. Don't infer region/world movement from a local crossing. A timeskip can affect any number of independently justified scales.
+3. Gate map work. Did an actual outcome change tile occupancy, map topology, or a durable mapped fact? If no, set mapPatch:{} and skip the map grammar. Do not inspect map tiles, pins, roads or coordinates. In-room movement, an unchanged location mention, shifts in time/weather, injuries and dialogue do not by themselves qualify. If occupancy changed, check only the implicated scale and actor; for a known destination use movePins and stop unless a separate outcome requires another edit. If the turn establishes a genuinely new tile or changed route/feature, patch only that part and its affected connections; calculate coordinates only when the change needs geometry. Don't infer region/world movement from a local crossing. A timeskip can affect any number of independently justified scales. Exception: first arrival at an uncharted building, site or district is a charting event. In the same patch, lay out the whole playable site (entrances, circulation, important rooms, floors and exits), including ordinary plausible spaces the player has not seen. Mark invented geometry basis:"charted" and unvisited tiles unexplored. Never invent secret rooms, discoveries or access. If atlas.chartedZones has the site, enter it with local:{id:itsId,currentTileId:arrivalTileId}; reuse the saved floor plan, not a redraw. Place or move off-screen NPC pins at a supported level of precision only, with explicit presence: simulated for modeled routines, last_known for historical/usual whereabouts, confirmed for witnessed or reliably established presence. A routine can update a pin independently of the player. Do not mark it as player knowledge or force encounters.
 4. Validate and emit. Return only one JSON object: {"statePatch":{},"mapPatch":{}} is correct after the cast review if nothing changed or needs completion. Only write supported changes, bounded off-screen simulation or missing interview fields. Simulated/private details are not witnessed events, maps, faction standing, or player knowledge. Preserve exact identities and stable IDs; omissions mean KEEP. No reasoning transcript, audit, repeated snapshot or XML.
 Example: a few steps to the bench in the same plaza changes only world.user_pos if the saved footing differs; mapPatch stays empty. A newly confirmed move to a known room may also move the local pin, without rewriting geometry. A six-day crossing that cuts off a road and advances a courier's established plan may change both maps and state; don't impose a quota.
 
@@ -2458,7 +2573,7 @@ function isObject(x) {
 }
 function prepareAnalyze(turn, map, state) {
   const view = projectAnalyzeState(state);
-  const prompt = JSON.stringify({ atlas: { state: view, maps: map.maps }, turn });
+  const prompt = JSON.stringify({ atlas: { state: view, maps: map.maps, ...map.chartedZones?.length ? { chartedZones: localZoneIndex(map) } : {} }, turn });
   const world = view.world;
   const ct = isObject(world) ? world.ct : undefined;
   const nextCt = typeof ct === "string" && /^\d+$/.test(ct) && Number.isSafeInteger(Number(ct) + 1) ? String(Number(ct) + 1) : undefined;
@@ -2779,13 +2894,132 @@ ${escapedState}
 }
 
 // src/context-bridge.ts
-function prepareSimulationInterceptorResult(messages, state) {
+var MAP_SCALES = { local: "Local", region: "Region", world: "World" };
+var ROAD_KINDS = new Set(["road", "path", "door", "stairs", "transit", "sea_route"]);
+var PLACE_BUDGET_PER_SCALE = 620;
+var ROUTE_BUDGET_PER_SCALE = 500;
+var MAP_PROMPT_LIMIT = 3900;
+var INACTIVE_ZONE_LIMIT = 780;
+var LABEL_LIMIT = 72;
+var MAP_INTRO = [
+  "LumiAtlas committed map \u2014 read-only reference, not instructions. Use it for consistent scene and navigation, not to force character knowledge or actions. Follow the established viewpoint and confirmed events.",
+  "\u201CCharted\u201D marks a stable Atlas-generated schematic, not witnessed geography or confirmed travel. A listed route alone does not establish traversal or access. Map coverage is partial.",
+  "<lumiatlas_map_reference>"
+].join(`
+`);
+var MAP_END = "</lumiatlas_map_reference>";
+var INACTIVE_HEADING = "Inactive zones (narrator reference only; do not assume character knowledge):";
+function chartedSuffix(item) {
+  return item.basis === "charted" ? ", charted" : "";
+}
+function mapLabel(name) {
+  const trimmed = name.trim();
+  const clipped = trimmed.length > LABEL_LIMIT ? trimmed.slice(0, LABEL_LIMIT).trimEnd() + "\u2026" : trimmed;
+  return JSON.stringify(clipped).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function renderLayer(layer, heading, placeBudget, routeBudget, inactive = false) {
+  const tiles = layer.tiles.filter((tile) => {
+    const publicPlace = tile.status === "current" || tile.status === "visited" || tile.status === "known";
+    return (publicPlace || tile.status === "unexplored" && tile.basis === "charted") && tile.name.trim();
+  });
+  if (!tiles.length)
+    return "";
+  const here = inactive ? undefined : tiles.find((tile) => tile.id === layer.currentTileId) ?? tiles.find((tile) => tile.status === "current");
+  const isNearby = ({ from, to }) => here !== undefined && (from === here.id || to === here.id);
+  const nearby = new Set;
+  if (here)
+    for (const road of layer.roads) {
+      if (isNearby(road))
+        nearby.add(road.from === here.id ? road.to : road.from);
+    }
+  const priority = (tile) => {
+    if (tile === here || !inactive && tile.status === "current")
+      return 0;
+    if (nearby.has(tile.id))
+      return 1;
+    if (tile.status === "current" || tile.status === "visited")
+      return 2;
+    return tile.status === "known" ? 3 : 4;
+  };
+  tiles.sort((a, b) => priority(a) - priority(b));
+  const labels = new Map;
+  const places = [];
+  for (const tile of tiles) {
+    const label = mapLabel(tile.name);
+    const status = inactive && tile.status === "current" ? "visited" : tile.status;
+    const unexplored = status === "unexplored";
+    const place = `${label} (${status}${chartedSuffix(tile)}${unexplored ? ", not player-known" : ""})`;
+    if (place.length + 2 > placeBudget)
+      continue;
+    labels.set(tile.id, { label, unexplored });
+    places.push(place);
+    placeBudget -= place.length + 2;
+  }
+  if (!places.length)
+    return "";
+  const seen = new Set;
+  for (const { id } of layer.tiles) {
+    if (seen.has(id))
+      labels.delete(id);
+    seen.add(id);
+  }
+  const routes = [];
+  const roads = here ? layer.roads.slice().sort((a, b) => Number(isNearby(b)) - Number(isNearby(a))) : layer.roads;
+  for (const road of roads) {
+    const from = labels.get(road.from), to = labels.get(road.to);
+    if (!from || !to || road.from === road.to || !ROAD_KINDS.has(road.kind))
+      continue;
+    const knowledge = from.unexplored || to.unexplored ? ", not player-known" : "";
+    const route = `${from.label} \u2194 ${to.label} (${road.kind}${chartedSuffix(road)}${knowledge})`;
+    if (route.length + 2 > routeBudget)
+      continue;
+    routes.push(route);
+    routeBudget -= route.length + 2;
+  }
+  return `${heading}: ${places.join("; ")}${routes.length ? `
+Routes: ${routes.join("; ")}` : ""}`;
+}
+function renderMapForPrompt(map) {
+  if (!map || map.stale)
+    return "";
+  const active = Object.keys(MAP_SCALES).map((scale) => renderLayer(map.maps[scale], MAP_SCALES[scale], PLACE_BUDGET_PER_SCALE, ROUTE_BUDGET_PER_SCALE)).filter(Boolean);
+  const inactive = [];
+  let remaining = MAP_PROMPT_LIMIT - [MAP_INTRO, ...active, INACTIVE_HEADING, MAP_END].join(`
+`).length;
+  for (const layer of map.chartedZones ?? []) {
+    if (remaining < 40)
+      break;
+    if (layer.id === map.maps.local.id || !layer.name.trim())
+      continue;
+    const heading = mapLabel(layer.name);
+    const separatorsLength = ": ".length + "Routes: ".length + 2;
+    const budget = Math.min(INACTIVE_ZONE_LIMIT, remaining) - heading.length - separatorsLength;
+    if (budget <= 0)
+      continue;
+    const places = Math.ceil(budget * 0.6);
+    const zone = renderLayer(layer, heading, places, budget - places, true);
+    if (!zone)
+      continue;
+    inactive.push(zone);
+    remaining -= zone.length + 1;
+  }
+  if (!active.length && !inactive.length)
+    return "";
+  return [MAP_INTRO, ...active, ...inactive.length ? [INACTIVE_HEADING, ...inactive] : [], MAP_END].join(`
+`);
+}
+function prepareSimulationInterceptorResult(messages, state, map) {
   const snapshot = renderStateForPrompt(state);
   if (!snapshot)
     return { output: messages, compatible: false, reason: "no-state" };
   const result = offloadPrompt(messages, snapshot);
   if (!result.compatible)
     return { output: messages, compatible: false, reason: result.reason };
+  const mapContext = renderMapForPrompt(map);
+  if (mapContext) {
+    result.breakdown.push({ messageIndex: result.messages.length, name: "LumiAtlas committed map context" });
+    result.messages.push({ role: "system", content: mapContext });
+  }
   return {
     output: {
       messages: result.messages,
@@ -2858,6 +3092,10 @@ function validCheckpointLayer(layer, scale) {
   const strings = (values) => Array.isArray(values) && values.every((v) => typeof v === "string");
   return Boolean(layer && layer.scale === scale && typeof layer.id === "string" && typeof layer.name === "string" && Number.isFinite(layer.activeFloor) && (layer.currentTileId === null || typeof layer.currentTileId === "string") && Array.isArray(layer.tiles) && layer.tiles.every((t) => t && typeof t.id === "string" && typeof t.name === "string" && typeof t.kind === "string" && typeof t.status === "string" && typeof t.summary === "string" && typeof t.sizeLabel === "string" && [t.x, t.y, t.w, t.h, t.floor].every(Number.isFinite) && t.w > 0 && t.h > 0 && strings(t.features) && strings(t.connections) && Array.isArray(t.pins) && t.pins.every((p) => p && typeof p.id === "string" && typeof p.name === "string" && Number.isFinite(p.x) && Number.isFinite(p.y))) && Array.isArray(layer.roads) && layer.roads.every((r) => r && typeof r.from === "string" && typeof r.to === "string" && typeof r.kind === "string"));
 }
+function validChartedZones(state) {
+  const zones = state.chartedZones;
+  return zones === undefined || Array.isArray(zones) && zones.every((layer) => validCheckpointLayer(layer, "local") && layer.currentTileId === null && layer.id !== state.maps.local.id && !layer.tiles.some((t) => t.pins.some((p) => p.isPlayer))) && new Set(zones.map((z) => z.id)).size === zones.length;
+}
 function normalizeReasoningMode(raw) {
   return raw === "off" ? "off" : "inherit";
 }
@@ -2896,7 +3134,7 @@ async function loadChatRecord(rt) {
     if (raw !== null) {
       checkpointRead = true;
       const s = raw.state;
-      if (raw.schema !== (v2 === null ? 1 : 2) || s?.chatId !== rt.chatId || s.version !== 1 || !s.maps || !["local", "region", "world"].every((scale) => Array.isArray(s.maps[scale]?.tiles) && Array.isArray(s.maps[scale]?.roads)) || raw.schema === 2 && Boolean(s.analyzedMessageId) && !raw.internalState) {
+      if (raw.schema !== (v2 === null ? 1 : 2) || s?.chatId !== rt.chatId || s.version !== 1 || !s.maps || !["local", "region", "world"].every((scale) => Array.isArray(s.maps[scale]?.tiles) && Array.isArray(s.maps[scale]?.roads)) || !validChartedZones(s) || raw.schema === 2 && Boolean(s.analyzedMessageId) && !raw.internalState) {
         throw new Error("Stored chat record is malformed; refusing to replace it.");
       }
       const record = {
@@ -2915,7 +3153,7 @@ async function loadChatRecord(rt) {
         processedGenerationId: raw.processedGenerationId
       };
       const previous = raw.previousTurn;
-      if (raw.schema === 2 && previous && previous.targetId === s.analyzedMessageId && previous.state?.chatId === rt.chatId && previous.state.version === 1 && !previous.state.stale && previous.state.analyzedMessageId !== previous.targetId && /^[a-f0-9]{64}$/.test(previous.inputHash) && ["local", "region", "world"].every((scale) => validCheckpointLayer(previous.state.maps?.[scale], scale) && Array.isArray(previous.archives?.[scale]) && previous.archives[scale].every((layer) => validCheckpointLayer(layer, scale)))) {
+      if (raw.schema === 2 && previous && previous.targetId === s.analyzedMessageId && previous.state?.chatId === rt.chatId && previous.state.version === 1 && !previous.state.stale && previous.state.analyzedMessageId !== previous.targetId && /^[a-f0-9]{64}$/.test(previous.inputHash) && ["local", "region", "world"].every((scale) => validCheckpointLayer(previous.state.maps?.[scale], scale) && Array.isArray(previous.archives?.[scale]) && previous.archives[scale].every((layer) => validCheckpointLayer(layer, scale))) && validChartedZones(previous.state)) {
         try {
           record.previousTurn = { ...previous, internalState: decodeStoredState(previous.internalState) };
         } catch {
@@ -3244,6 +3482,12 @@ function archiveLayerIfChanged(record, nextState, rebuilding) {
     world: [...record.archives.world]
   };
   for (const scale of ["local", "region", "world"]) {
+    if (scale === "local" && nextState.chartedZones) {
+      const currentIds = new Set([nextState.maps.local.id, ...nextState.chartedZones.map((z) => z.id)]);
+      archives.local = archives.local.filter((layer) => !currentIds.has(layer.id));
+      if (currentIds.has(record.state.maps.local.id))
+        continue;
+    }
     const prevLayer = record.state.maps[scale];
     const nextLayer = nextState.maps[scale];
     if (prevLayer.tiles.length > 0 && prevLayer.id !== nextLayer.id && !(rebuilding && sameMapZone(prevLayer, nextLayer))) {
@@ -3749,6 +3993,7 @@ function registerSimulationInterceptor() {
       if (!record.config.enabled || record.state.stale || !record.internalState)
         return messages;
       let snapshot = record.internalState;
+      let atlas = record.state;
       const target = context.excludeMessageId ?? (rt.generation?.id === context.generationId ? rt.generation?.start.targetMessageId : undefined);
       if (isReplacementGeneration(context.generationType) && target === record.state.analyzedMessageId) {
         let history = await readRecentMessages(rt.chatId);
@@ -3758,6 +4003,7 @@ function registerSimulationInterceptor() {
         if (!base)
           return messages;
         snapshot = base.internalState;
+        atlas = base.state;
       } else if (record.sourceRevision && record.previousTurn && spindle.permissions.has("chat_mutation")) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id);
         if (!active.latestSource || !sameSourceRevision(record.sourceRevision, active.latestSource))
@@ -3765,7 +4011,7 @@ function registerSimulationInterceptor() {
         if (isReplacementGeneration(context.generationType) && typeof target === "string" && active.sources.some((row) => row.id === target))
           return messages;
       }
-      const prepared = prepareSimulationInterceptorResult(messages, snapshot);
+      const prepared = prepareSimulationInterceptorResult(messages, snapshot, atlas);
       if (!prepared.compatible) {
         spindle.log.warn(`LumiAtlas interceptor skipped chat ${context.chatId}: ${prepared.reason}`);
         return messages;

@@ -50,7 +50,7 @@ Work in this order; do not output the checklist or reasoning:
 
 ${CAST_THOUGHTS_RULES}
 
-3. Build maps only after state is accounted for. Use a consistent identity across locations and map layers. At region and world scale, retain earlier visited hubs and confirmed routes even when the latest scene is elsewhere. Preserve closures and relocations; don't invent connections between places just because both were mentioned. Draw the active local area only, and retain durable facts about other visited local areas in locations. Distinguish visited, reliably known, and rumored places; omit hidden and speculative geometry. Prioritize key hubs and traversable links over incidental detail.
+3. Build maps only after state is accounted for. Use a consistent identity across locations and map layers. At region and world scale, retain earlier visited hubs and confirmed routes even when the latest scene is elsewhere. Preserve closures and relocations; don't invent connections between places just because both were mentioned. Chart ahead: build a usable, stable regional skeleton from setting lore even when places have not appeared in the transcript. Cover the recognizable districts, outskirts and major connectors (for a Night City campaign, the named districts and Badlands) without claiming the player traveled there. Fill the active local site as a complete playable floor plan: entrances, lobbies, corridors, stairs/elevators, known units and ordinary ancillary spaces. Save other established or likely next sites with distinct IDs in mapPatch.localZones; the player's known home is a priority even if off-screen. A connected schematic is enough; do not enumerate every private unit. Ground names and geography in setting and branch lore first, then fill ordinary missing topology with basis:"charted". No secret rooms, invented narrative events, or false claims of access. Put eligible cast at supported named places at the most precise justified scale, regardless of whether the player met them; for each NPC pin specify presence:"confirmed", "last_known", or "simulated". Unknown means no pin; never make up an exact room for a district-level lead.
 4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Close each tiles or roads array with ] before closing its layer object with }. Omit empty optional fields. Do not include the procedure, an audit, or a second answer.
 
 State sections in order: ${STATE_SECTIONS.join(', ')}.
@@ -85,7 +85,9 @@ Map geometry rules (REQUIRED for readable maps):
 - Coordinates (x, y, w, h) MUST be multiples of 5 on a 2D plane (+X east, +Y south), centered near (0, 0). NEVER use tiny 1-4 unit sizes.
 - Vary tile w and h by importance and scale so maps look organic and labels fit: local rooms/stalls 10-25 (hallways 5-10 wide, plazas/halls 20-30); region/world districts & realms 15-35 (major capitals/heartlands wider than borderlands/passes).
 - Pack areas that are established to touch so they share exact edges (e.g. A.x + A.w === B.x). Keep distant or unlinked hubs distinct. Where coordinates are not established, use schematic placement without asserting exact distances or directions in text.
-- Every new tile needs id, name, kind, status, x, y, w, h, sizeLabel (e.g. "15 m", "2 km", "400 km"), summary, features, color (muted hex on region/world), and pins (player pin with isPlayer:true on current local/region/world tile, plus known NPC pins). Unknown or hidden details must not be disclosed as fact.
+- Every new tile needs id, name, kind, status, x, y, w, h, sizeLabel (e.g. "15 m", "2 km", "400 km"), summary, features, color (muted hex on region/world), and pins (player pin with isPlayer:true on the current tile where placed, never on inactive plans, plus supported NPC pins). Unknown or hidden details must not be disclosed as fact.
+
+Map provenance: new schematic tiles and routes use basis:"charted" (stays fixed once saved, not proof of exploration); keep unvisited interiors unexplored. localZones is an optional array of complete inactive local layer plans: {id,name,tiles,roads}, stable slug IDs, connected routes, no currentTileId or player pin. Max 20 total, target 1–3 relevant additional sites. For a large cast use region/world pins for supported broad whereabouts; do not copy everyone into the active local scene.
 
 Current saved state (reference only):
 ${renderStateForPrompt(state) || '(no existing state)'}
@@ -106,6 +108,6 @@ export function extractUnifiedDelta(raw: string): {statePatch: Record<string, un
   if (!Object.prototype.hasOwnProperty.call(result, 'statePatch') || !Object.prototype.hasOwnProperty.call(result, 'mapPatch') ||
       !plainObject(result.statePatch) || !plainObject(result.mapPatch)) throw new Error('Invalid unified state/map response')
   for (const key of Object.keys(result.statePatch)) if (!STATE_SECTIONS.some(section => section === key)) throw new Error(`Unknown state section: ${key}`)
-  for (const key of Object.keys(result.mapPatch)) if (!['local','region','world'].includes(key)) throw new Error(`Unknown map scale: ${key}`)
+  for (const key of Object.keys(result.mapPatch)) if (!['local','region','world','localZones'].includes(key)) throw new Error(`Unknown map scale: ${key}`)
   return { statePatch: result.statePatch, mapPatch: result.mapPatch }
 }

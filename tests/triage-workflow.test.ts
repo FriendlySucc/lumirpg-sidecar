@@ -40,7 +40,8 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
     generate:{rawStream:async function* (r:Bag){requests.push(r);result.during?.();if(result.unfinished){yield {type:'token',token:JSON.stringify(result.next)};return}yield {type:'done',content:JSON.stringify(result.next),finish_reason:result.finish ?? 'stop'}}},
     on:(ev:string,fn:Function)=>{handlers.set(ev,fn);return ()=>{}},onFrontendMessage:(fn:Function)=>{frontend=fn},registerInterceptor:(fn:Function)=>{intercept=fn;return ()=>{}},sendToFrontend:(m:Bag)=>notices.push(m),log:{info:()=>{},warn:()=>{},error:()=>{}}
   }
-  await import(`../src/backend.js?triage-workflow=${++sequence}`)
+  const backend = process.env.LUMIATLAS_TEST_DIST ? '../dist/backend.js' : '../src/backend.js'
+  await import(`${backend}?triage-workflow=${++sequence}`)
   const until = async (check:()=>boolean) => { for(let i=0;i<250;i++){if(check())return;await Bun.sleep(4)} throw new Error(`No terminal status: ${notices.at(-1)?.message}`) }
   async function run(mode:'update'|'rebuild'|'auto'|'edit'='update', instruction?: string) {
     const n = notices.length
@@ -55,6 +56,28 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   }
   return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
 }
+
+test('Rebuild saves ahead-of-play maps, reload restores them, and both Analyze and RP receive geography', async()=>{
+  const rows = [...old]
+  const h = await harness(rows,{})
+  h.result.next = {statePatch:{world:{fields:{loc:'Night City'}}},mapPatch:{
+    region:{id:'night_city',name:'Night City',tiles:[{id:'santo_domingo',name:'Santo Domingo',status:'known'},{id:'badlands',name:'Badlands',status:'known'}],roads:[{from:'santo_domingo',to:'badlands',basis:'charted'}]},
+    localZones:[{id:'apartment_building',name:'Apartment Building',tiles:[{id:'lobby',name:'Lobby'},{id:'landing',name:'Landing',floor:2}],roads:[{from:'lobby',to:'landing',kind:'stairs'}]}],
+  }}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const restored = await harness(rows,Object.fromEntries(h.files))
+  expect((await restored.init()).state.chartedZones[0].currentTileId).toBeNull()
+  expect(JSON.stringify(await restored.rp())).toContain('Badlands')
+  rows.push(msg('u2','user','I head home.'),msg('a2','assistant','You step into the apartment lobby.'))
+  restored.result.next = {statePatch:{},mapPatch:{local:{id:'apartment_building',currentTileId:'lobby'}}}
+  const entered = await restored.run()
+  expect(entered.status).toBe('ready')
+  expect(entered.state.maps.local.currentTileId).toBe('lobby')
+  expect(entered.state.maps.local.tiles.map((t: Bag)=>t.id)).toEqual(['lobby','landing'])
+  expect(restored.requests).toHaveLength(1)
+  expect(restored.bgReads).toEqual([])
+  expect(JSON.parse(restored.requests[0].messages[1].content).atlas.chartedZones[0].id).toBe('apartment_building')
+})
 
 test('Rebuild, Analyze and swipe replay share structured inventory without writing the transcript', async()=>{
   const rows = [...old]

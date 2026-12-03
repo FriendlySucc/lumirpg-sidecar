@@ -34,7 +34,10 @@ export interface ConnectionOption {
   provider: string
 }
 
+export type PinPresence = 'confirmed' | 'last_known' | 'simulated'
+
 export interface Pin {
+  presence?: PinPresence
   id: string
   name: string
   /** Tile-local normalized X in [0..1] */
@@ -47,6 +50,7 @@ export interface Pin {
 }
 
 export interface Road {
+  basis?: 'charted'
   from: string
   to: string
   kind: 'road' | 'path' | 'door' | 'stairs' | 'transit' | 'sea_route'
@@ -54,6 +58,7 @@ export interface Road {
 }
 
 export interface Tile {
+  basis?: 'charted'
   id: string
   name: string
   kind: TileKind
@@ -92,6 +97,8 @@ export interface AtlasState {
   staleReason: string
   currentLocation: string
   maps: Record<Scale, MapLayer>
+  /** Saved local plans and inactive locations; never the active local layer. */
+  chartedZones?: MapLayer[]
   notes: string[]
 }
 

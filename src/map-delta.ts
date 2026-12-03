@@ -1,3 +1,4 @@
+import { applyAnalyzeMap } from './analyze-map.js'
 import { sanitizeLayer } from './geometry.js'
 import type { AtlasState, Scale, Tile } from './types.js'
 
@@ -49,5 +50,5 @@ export function applyMapDelta(previous: AtlasState, delta: unknown): AtlasState 
     }
     next.maps[scale] = sanitizeLayer(raw, scale, sameMap ? old : undefined)
   }
-  return next
+  return Object.hasOwn(maps, 'localZones') ? applyAnalyzeMap(next, {localZones:maps.localZones}) : next
 }

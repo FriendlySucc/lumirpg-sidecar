@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { Window } from 'happy-dom'
 import type { AtlasState } from '../src/types.js'
-import { setup } from '../src/frontend.js'
+const {setup}: typeof import('../src/frontend.js') = await import(process.env.LUMIATLAS_TEST_DIST ? '../dist/frontend.js' : '../src/frontend.js')
 
 function makeSampleState(chatId = 'chat_abc'): AtlasState {
   return {
@@ -790,6 +790,29 @@ describe('LumiAtlas frontend host lifecycle', () => {
     host.emitEvent('CHAT_SWITCHED', { chatId: null })
     expect(stateContent.textContent).toContain('Open a chat')
     teardown()
+  })
+
+  test('the Zone picker opens a precharted building and labels its simulated cast pins', () => {
+    const host = createMockHost(win.document as unknown as Document)
+    const teardown = setup(host.ctx as unknown as Parameters<typeof setup>[0])
+    try {
+      const atlas = makeSampleState()
+      const tile = {...atlas.maps.local.tiles[0],name:'Building lobby',basis:'charted' as const,status:'unexplored' as const,
+        pins:[{id:'npc',name:'Caretaker',x:0.5,y:0.5,presence:'simulated' as const}]}
+      atlas.chartedZones = [{...atlas.maps.local,id:'building',name:'Apartment building',currentTileId:null,tiles:[tile],roads:[]}]
+      host.emitBackend({type:'init',requestId:'uuid-v4-1',activeChatId:'chat_abc',
+        config:{enabled:true,autoUpdate:true,connectionId:'conn',reasoningMode:'inherit'},
+        connections:[],state:atlas,busy:false,statusMessage:'Ready',error:null})
+      const zone = host.tabRoot.querySelector('select[aria-label="Zone map"]') as HTMLSelectElement
+      expect([...zone.options].map(o => o.value)).toContain('building')
+      zone.value = 'building'
+      zone.dispatchEvent(new win.Event('change') as unknown as Event)
+      const text = host.tabRoot.querySelector('.la-inspector')?.textContent
+      expect(text).toContain('Building lobby')
+      expect(text).toContain('Charted')
+      expect(text).toContain('Caretaker — Simulated')
+      expect(text).not.toContain('Characters Here')
+    } finally { teardown() }
   })
 
   test('map navigation keeps archived zone selection and zoom across scale changes and refresh', () => {
