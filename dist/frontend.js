@@ -1900,17 +1900,17 @@ ${HEALTH_STYLES}
   background: var(--la-base);
 }
 .la-root * { box-sizing: border-box; }
-.la-inline { min-width: 0; padding: 0 .8em .8em; }
+.la-inline { min-width: 0; padding: 0 var(--la-card-inset) var(--la-card-inset); }
 .la-inline[hidden] { display: none; }
-.la-message-panel { display: block; container: atlas-card / inline-size; box-sizing: border-box; overflow-wrap: anywhere; width: 100%; min-width: 0; max-width: 100%; margin: .55em 0 .75em; border: 1px solid var(--la-line); border-radius: 18px; background: radial-gradient(ellipse at top left, #462d43, var(--la-base) 67%); box-shadow: 0 5px 20px #130d1955; font: calc(14px * var(--lumiverse-font-scale, 1))/1.45 var(--lumiverse-font-family, system-ui, sans-serif); }
-.la-quick { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: .55em; padding: .8em; color: var(--la-ink); font: inherit; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.la-message-panel { --la-card-inset: clamp(8px, 3cqi, 12px); display: block; container: atlas-card / inline-size; box-sizing: border-box; overflow-wrap: anywhere; width: 100%; min-width: 0; max-width: 100%; margin: .55em 0 .75em; border: 1px solid var(--la-line); border-radius: 18px; background: radial-gradient(ellipse at top left, #462d43, var(--la-base) 67%); box-shadow: 0 5px 20px #130d1955; font: calc(14px * var(--lumiverse-font-scale, 1))/1.45 var(--lumiverse-font-family, system-ui, sans-serif); }
+.la-quick { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: .65em; padding: var(--la-card-inset); color: var(--la-ink); font: inherit; text-align: start; white-space: normal; overflow-wrap: anywhere; }
 .la-quick *, .la-quick { box-sizing: border-box; }
 .la-quick[hidden], .la-quick [hidden], .la-section-grid[hidden] { display: none; }
 .la-hud-header { display: flex; flex-wrap: wrap; align-items: center; gap: .55em .7em; padding-bottom: .2em; }
 .la-hud-brand { margin-inline-start: auto; color: var(--la-soft); font-size: .84em; font-weight: 650; letter-spacing: .025em; }
 .la-hud-sync { display: block; color: var(--la-muted); font-size: .84em; }
 .la-hud-crest { display: grid; place-items: center; flex: none; width: 2.45em; aspect-ratio: 1; border-radius: 40%; background: linear-gradient(145deg, #ffdaeb, #e7b7ec); color: #4d2645; font: 750 1.1em/1 var(--lumiverse-font-family, system-ui, sans-serif); }
-.la-hud-identity { min-width: 0; }
+.la-hud-identity { min-width: 0; flex: 1 1 8em; }
 .la-hud-identity strong { display: block; color: var(--la-ink); font-size: 1.18em; font-weight: 750; line-height: 1.2; }
 .la-hud-label { display: block; font-size: .86em; letter-spacing: .075em; text-transform: uppercase; color: var(--la-soft); }
 .la-hud-panels { display: grid; gap: .4em; }
@@ -1940,18 +1940,21 @@ ${HEALTH_STYLES}
 .la-hud-resource meter { width: 100%; accent-color: var(--la-accent); }
 .la-quick button:focus-visible, .la-root button:focus-visible, .la-root select:focus-visible { outline: 2px solid var(--la-accent); outline-offset: 2px; }
 
-.la-inline > .la-root { height: auto; min-width: 0; max-height: 60dvh; padding: .65em; border: 1px solid var(--la-line); border-radius: 13px; }
-.la-view-controls { display: flex; flex-direction: column; flex: none; gap: 0.45em; max-height: 28dvh; overflow-y: auto; }
-.la-section-grid { display: flex; flex-wrap: wrap; gap: 0.35em; min-width: 0; }
+.la-inline > .la-root { height: auto; min-width: 0; max-height: var(--la-inline-height, 60dvh); padding: var(--la-detail-inset, .65em); border: 1px solid var(--la-line); border-radius: 13px; }
+.la-view-controls { display: flex; flex-direction: column; flex: none; gap: .55em; max-height: var(--la-controls-height, 28dvh); overflow-y: var(--la-view-overflow, auto); }
+.la-view-picker-row { display: flex; flex-wrap: wrap; align-items: end; justify-content: flex-end; gap: .5em; min-width: 0; }
+.la-field.la-section-field { display: var(--la-picker-display, none); flex: 1 1 10em; }
+.la-field.la-section-field[hidden] { display: none; }
+.la-section-grid { display: var(--la-section-grid-display, flex); flex-wrap: wrap; gap: 0.35em; min-width: 0; }
 .la-section-grid .la-section-pick { display: inline-flex; align-items: center; gap: 0.4em; min-height: 2.65em; padding-inline: 0.8em; text-align: left; max-width: 100%; }
 .la-section-grid .la-section-glyph { flex: none; }
 .la-section-grid .la-section-pick[aria-pressed="true"] { border-color: var(--la-accent); background: var(--la-raised); color: var(--la-accent); }
 .la-section-grid .la-section-pick:focus-visible { outline: 2px solid var(--la-accent); outline-offset: -2px; }
 .la-view-controls > .la-map-controls { padding: 0; }
-.la-inline-content { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
+.la-inline-content { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: var(--la-view-overflow, auto); overscroll-behavior-y: var(--la-view-overscroll, contain); }
 .la-inline-content > * { flex-shrink: 0; }
 .la-settings-menu { display: grid; gap: 8px; min-width: 0; }
-.la-settings-trigger { align-self: flex-end; }
+.la-settings-trigger { flex: none; }
 .la-view-controls > [hidden], .la-browser[hidden], .la-browser > [hidden], .la-settings-menu[hidden] { display: none; }
 
 /* ── Header ── */
@@ -2331,7 +2334,8 @@ ${HEALTH_STYLES}
 
 /* ── Map section ── */
 .la-map-controls { display: flex; gap: 4px; padding: 5px 8px; flex-wrap: wrap; align-items: center; }
-.la-map-controls .la-field { flex: 1; min-width: 80px; }
+.la-map-controls .la-field { flex: 1 1 8em; }
+.la-map-controls .la-field:last-child { flex-grow: 2; }
 .la-canvas-wrap {
   position: relative; width: 100%;
   aspect-ratio: 4 / 3;
@@ -2360,7 +2364,8 @@ ${HEALTH_STYLES}
   padding: 2px 3px; border-radius: 6px;
   background: rgba(15,13,11,0.82); border: 1px solid var(--la-line);
 }
-.la-hud-floors:empty { display: none; }
+.la-hud-floors:empty, .la-map-hud .la-floor-select[hidden] { display: none; }
+.la-map-hud .la-floor-select { display: var(--la-floor-select-display, none); width: auto; max-width: 100%; pointer-events: auto; border-radius: 6px; }
 .la-hud-floors > button { flex: none; }
 .la-hud-badge { position: absolute; left: 6px; top: 6px; padding: 2px 6px; border-radius: 4px; font-size: 0.85em; font-weight: 600; background: rgba(15,13,11,0.82); border: 1px solid var(--la-line); color: #b0a898; pointer-events: none; }
 
@@ -2374,8 +2379,8 @@ ${HEALTH_STYLES}
 .la-pin-label { fill: #e8e4df; font-weight: 700; pointer-events: none; paint-order: stroke; stroke: rgba(15,13,11,0.9); stroke-width: 0.6; stroke-linejoin: round; }
 
 .la-map-toolbar { display: flex; align-items: center; gap: 3px; padding: 4px 8px; flex-wrap: wrap; border-top: 1px solid var(--la-line); }
-.la-floors { display: inline-flex; gap: 3px; align-items: center; }
-.la-inspector { padding: 6px 8px; border-top: 1px solid var(--la-line); display: flex; flex-direction: column; gap: 4px; }
+
+.la-inspector { padding: .65em .75em; border-top: 1px solid var(--la-line); display: flex; flex-direction: column; gap: .45em; }
 .la-insp-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .la-insp-title { font-size: 1em; font-weight: 700; color: #f0ebe4; }
 .la-pill-row { display: flex; gap: 3px; flex-wrap: wrap; }
@@ -2406,15 +2411,36 @@ ${HEALTH_STYLES}
   .la-med-map svg { height: 9em; }
 }
 @container atlas-card (max-width: 31em) {
-  .la-quick-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .la-inline {
+    --la-inline-height: none;
+    --la-controls-height: none;
+    --la-view-overflow: visible;
+    --la-view-overscroll: auto;
+    --la-detail-inset: 8px;
+    --la-picker-display: flex;
+    --la-section-grid-display: none;
+  }
+  .la-inline .la-view-controls:has(> .la-view-picker-row > .la-section-field[hidden]):has(> .la-map-controls[hidden]) { display: none; }
+  .la-hud-header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+  .la-hud-brand { display: none; }
+  .la-hud-minimap { width: clamp(44px, 15cqi, 84px); }
+  .la-hud-world-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5em), 1fr)); }
+  .la-hud-scene > dl { grid-template-columns: minmax(0, 1fr); }
+  .la-quick-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45em; }
   .la-quick-actions button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .la-map-hud { --la-floor-select-display: block; flex-wrap: wrap; }
+  .la-hud-floors { display: none; }
+  .la-map-toolbar { gap: .4em; }
+}
+@container atlas-card (max-width: 16em) {
+  .la-quick-actions { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .la-btn { transition: none; }
   .la-thinking-dot.la-pulse { animation: none; }
 }
 @media (pointer: coarse) {
-  .la-quick-actions button, .la-root .la-btn, .la-root .la-select { min-height: 44px; }
+  .la-quick-actions button, .la-hud-minimap, .la-root .la-btn, .la-root .la-select, .la-neighbor-btn { min-height: 44px; }
   .la-hud-corner .la-btn { min-width: 44px; }
   .la-root .la-select { font-size: max(16px, 1em); }
   .la-svg { touch-action: pan-y pinch-zoom; }
@@ -2774,8 +2800,11 @@ function setup(ctx) {
   const floorBar = el3("div", "la-hud-floors");
   floorBar.setAttribute("aria-label", "Map floors");
   const emptyOverlay = el3("div", "la-empty-overlay");
+  const floorSelect = el3("select", "la-select la-floor-select");
+  floorSelect.setAttribute("aria-label", "Map floor");
+  floorSelect.hidden = true;
   const mapHud = el3("div", "la-map-hud");
-  mapHud.append(floorBar, hudCorner);
+  mapHud.append(floorBar, floorSelect, hudCorner);
   canvasWrap.append(svg, hudBadge, mapHud, emptyOverlay);
   const mapToolbar = el3("div", "la-map-toolbar");
   const pinsToggle = el3("button", "la-btn la-btn-active", "Pins");
@@ -2837,6 +2866,12 @@ function setup(ctx) {
   let quickMode = false;
   let selectedView = "map";
   const viewButtons = new Map;
+  const sectionPicker = el3("select", "la-select");
+  sectionPicker.setAttribute("aria-label", "Atlas section");
+  const pickerField = el3("label", "la-field la-section-field", "Section");
+  pickerField.append(sectionPicker);
+  const pickerRow = el3("div", "la-view-picker-row");
+  const sectionOptions = new Map;
   if (messageMount) {
     const choices = [
       ...STATE_SECTIONS.slice(0, 3),
@@ -2856,8 +2891,14 @@ function setup(ctx) {
       button.append(glyph, el3("span", undefined, label));
       navigation.append(button);
       viewButtons.set(id, button);
+      const option = el3("option", undefined, label);
+      option.value = id;
+      sectionOptions.set(id, option);
+      if (id !== "ledger")
+        sectionPicker.append(option);
     }
-    viewControls.append(navigation, mapControls);
+    pickerRow.append(pickerField);
+    viewControls.append(pickerRow, navigation, mapControls);
     root.append(viewControls, content);
   }
   const settingsMenu = el3("section", "la-settings-menu");
@@ -2865,7 +2906,7 @@ function setup(ctx) {
     settingsMenu.setAttribute("aria-label", "LumiAtlas settings");
     settingsBtn.setAttribute("aria-label", "Atlas settings");
     settingsBtn.classList.add("la-settings-trigger");
-    viewControls.prepend(settingsBtn);
+    pickerRow.append(settingsBtn);
     settingsMenu.append(header, settingsBox);
     content.append(settingsMenu);
   } else {
@@ -3468,7 +3509,13 @@ ${tile.summary}` : ""}`;
       const fullLedgerButton = viewButtons.get("ledger");
       if (fullLedgerButton)
         fullLedgerButton.hidden = !ledgerAvailable;
+      const ledgerOption = sectionOptions.get("ledger");
+      if (ledgerAvailable && !ledgerOption.parentElement)
+        sectionPicker.append(ledgerOption);
+      if (!ledgerAvailable)
+        ledgerOption.remove();
       navigation.hidden = quickMode;
+      pickerField.hidden = quickMode;
       settingsBtn.hidden = quickMode;
       const condition = readSavedFields("inv").get("status") || "";
       const world = readSavedFields("world");
@@ -3612,21 +3659,26 @@ ${state.stream.outputTail}`;
     }
     floorBar.replaceChildren();
     const layer = currentLayer();
-    if (layer && state.scale === "local") {
-      const floors = getFloors(layer);
-      if (floors.length > 1) {
-        for (const f of floors) {
-          const btn = el3("button", `la-btn${state.floor === f ? " la-btn-active" : ""}`, `F${f}`);
-          btn.type = "button";
-          btn.addEventListener("click", () => {
-            state.floor = f;
-            fitCamera(true);
-            renderAll();
-          });
-          floorBar.append(btn);
-        }
+    const floors = layer && state.scale === "local" ? getFloors(layer) : [];
+    floorSelect.hidden = floors.length < 2;
+    if (floors.length > 1) {
+      for (const f of floors) {
+        const btn = el3("button", `la-btn${state.floor === f ? " la-btn-active" : ""}`, `F${f}`);
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", String(state.floor === f));
+        btn.addEventListener("click", () => selectFloor(f));
+        floorBar.append(btn);
       }
     }
+    if (floorSelect.options.length !== floors.length || floors.some((f, index) => floorSelect.options[index].value !== String(f))) {
+      floorSelect.replaceChildren(...floors.map((f) => {
+        const option = el3("option", undefined, `Floor ${f}`);
+        option.value = String(f);
+        return option;
+      }));
+    }
+    if (floors.includes(state.floor))
+      floorSelect.value = String(state.floor);
     pinsToggle.classList.toggle("la-btn-active", state.showPins);
     roadsToggle.classList.toggle("la-btn-active", state.showRoads);
     labelsToggle.classList.toggle("la-btn-active", state.showLabels);
@@ -3634,6 +3686,8 @@ ${state.stream.outputTail}`;
       const active = selectedView === "states" ? state.stateSection : selectedView;
       for (const [id, button] of viewButtons)
         button.setAttribute("aria-pressed", String(id === active));
+      if (!quickMode && active !== "health" && sectionPicker.value !== active)
+        sectionPicker.value = active;
       mapControls.hidden = state.settingsOpen || selectedView !== "map";
       for (const [key, panel] of Object.entries(views))
         panel.hidden = key !== selectedView;
@@ -3732,19 +3786,35 @@ ${state.stream.outputTail}`;
         renderAll();
       });
   }
-  for (const [id, button] of viewButtons) {
-    on(button, "click", () => {
-      state.settingsOpen = false;
-      if (id === "map" || id === "ledger")
-        selectedView = id;
-      else {
-        selectedView = "states";
-        state.stateSection = id;
-      }
-      content.scrollTop = 0;
-      renderAll();
-    });
+  function selectSection(id) {
+    const button = viewButtons.get(id);
+    if (!button || button.hidden)
+      return;
+    state.settingsOpen = false;
+    if (id === "map" || id === "ledger")
+      selectedView = id;
+    else {
+      selectedView = "states";
+      state.stateSection = id;
+    }
+    content.scrollTop = 0;
+    renderAll();
   }
+  for (const [id, button] of viewButtons)
+    on(button, "click", () => selectSection(id));
+  on(sectionPicker, "change", () => selectSection(sectionPicker.value));
+  function selectFloor(floor) {
+    const layer = currentLayer();
+    if (state.scale !== "local" || !layer || !getFloors(layer).includes(floor))
+      return;
+    state.floor = floor;
+    fitCamera(true);
+    renderAll();
+  }
+  on(floorSelect, "change", () => {
+    if (floorSelect.value)
+      selectFloor(Number(floorSelect.value));
+  });
   on(zoneSelect, "change", () => {
     const picked = zoneSelect.value || null;
     if (!picked || !availableLayers(state.scale).some((layer) => layer.id === picked))
@@ -3832,7 +3902,7 @@ ${state.stream.outputTail}`;
   let dragging = false;
   let dragStartX = 0, dragStartY = 0, camStartX = 0, camStartY = 0;
   on(canvasWrap, "pointerdown", (ev) => {
-    if (pointer !== null || ev.button !== 0 || ev.target?.closest("button, .la-hud-floors"))
+    if (pointer !== null || ev.button !== 0 || ev.target?.closest("button, select, .la-hud-floors"))
       return;
     pointer = ev.pointerId;
     dragStartX = ev.clientX;

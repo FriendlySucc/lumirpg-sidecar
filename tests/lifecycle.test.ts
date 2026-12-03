@@ -326,8 +326,20 @@ describe('LumiAtlas frontend host lifecycle', () => {
     hud.querySelector<HTMLButtonElement>('[data-quick="health"]')!.click()
     expect(panel.hidden).toBe(false)
     expect(panel.querySelector<HTMLElement>('.la-section-grid')?.hidden).toBe(true)
+    const picker = panel.querySelector<HTMLSelectElement>('select[aria-label="Atlas section"]')!
+    const pickerField = picker.closest('label')!
+    expect(pickerField.hidden).toBe(true)
     expect(panel.querySelector('.la-health')?.textContent).toContain('No conditions recorded')
     full.click()
+    expect(pickerField.hidden).toBe(false)
+    expect(picker.value).toBe('map')
+    expect(picker.querySelector('option[value="ledger"]')).toBeNull()
+    picker.value = 'pair'
+    picker.dispatchEvent(new win.Event('change') as unknown as Event)
+    expect(panel.querySelector('.la-states-section')?.getAttribute('data-state-tone')).toBe('relationships')
+    expect(panel.querySelector('button[data-view="pair"]')?.getAttribute('aria-pressed')).toBe('true')
+    picker.value = 'map'
+    picker.dispatchEvent(new win.Event('change') as unknown as Event)
     expect(panel.hidden).toBe(false)
     expect(panel.querySelector<HTMLElement>('.la-section-grid')?.hidden).toBe(false)
     const settings = panel.querySelector<HTMLButtonElement>('button[aria-label="Atlas settings"]')!
@@ -904,6 +916,17 @@ describe('LumiAtlas frontend host lifecycle', () => {
     host.emitBackend(init)
     const zone = host.tabRoot.querySelector('select[aria-label="Zone map"]') as HTMLSelectElement
     expect(Array.from(zone.options, option => option.value)).toEqual(['kabuki_market', 'archive', 'other_market'])
+    const floor = host.tabRoot.querySelector<HTMLSelectElement>('select[aria-label="Map floor"]')!
+    const tile = atlas.maps.local.tiles[0]
+    const withLanding = {...atlas, maps:{...atlas.maps,local:{...atlas.maps.local,
+      tiles:[...atlas.maps.local.tiles,{...tile,id:'upper_landing',name:'Upper landing',floor:2,pins:[]}]}}}
+    host.emitBackend({type:'status',chatId:'chat_abc',status:'ready',message:'Ready',state:withLanding})
+    expect(floor.hidden).toBe(false)
+    expect(Array.from(floor.options, option => option.value)).toContain('2')
+    floor.value = '2'
+    floor.dispatchEvent(new win.Event('change') as unknown as Event)
+    expect(host.tabRoot.querySelector('.la-inspector')?.textContent).toContain('Upper landing')
+    expect(host.tabRoot.querySelector('.la-hud-floors button[aria-pressed="true"]')?.textContent).toBe('F2')
     zone.value = 'archive'
     zone.dispatchEvent(new win.Event('change') as unknown as Event)
     host.emitBackend({ type: 'status', chatId: 'chat_abc', status: 'ready', message: 'Ready', state: atlas,
