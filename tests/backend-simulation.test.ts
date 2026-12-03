@@ -24,6 +24,7 @@ const mock: Obj = {
   userStorage:{
     getJson:async(path:string, options:Obj)=>writes.has(path) ? structuredClone(writes.get(path)) : options.fallback,
     setJson:async(path:string, value:unknown)=>{ writes.set(path,structuredClone(value)) },
+    delete:async(path:string)=>{ writes.delete(path) },
   },
   connections:{list:async()=>[{id:'sidecar',name:'Background',model:'sidecar-model',provider:'custom'}]},
   chats:{getActive:async()=>({id:chat}),get:async(id:string, uid:string)=>id===chat&&uid===user?{id:chat}:null},

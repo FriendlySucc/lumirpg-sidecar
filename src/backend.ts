@@ -3,13 +3,15 @@ import {
   cleanText,
   emptyAtlasState,
 } from './geometry.js'
-import { migrateLastInternalState, applyStateDelta, type InternalState } from './internal-state.js'
+import { migrateLastInternalState, applyStateDelta, isEmptySection, type InternalState } from './internal-state.js'
 import { applyAnalyzeState, validateInventorySection } from './analyze-state.js'
 import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
 import { sameMapZone } from './map-identity.js'
 import { assessGeneration, isReplacementGeneration, sameSourceRevision, type GenerationStart } from './generation-policy.js'
 import { buildRebuildPrompt, extractUnifiedDelta, REBUILD_SYSTEM_PROMPT } from './unified-prompt.js'
+import { needsStagedRebuild, REBUILD_PROTOCOL, runRebuildPipeline, SMALL_REBUILD_TOKENS, type Reconstruction } from './rebuild-pipeline.js'
+import { applyAnalyzeMap } from './analyze-map.js'
 import { ANALYZE_SYSTEM_PROMPT, EDIT_SYSTEM_PROMPT, prepareAtlasEdit, prepareAnalyze, finishAnalyze, turnStart, sameStoryInput, type StoryRevision } from './analyze-turn.js'
 import { encodeStoredState, decodeStoredState, type StoredStateV2 } from './state-storage.js'
 import { prepareSimulationInterceptorResult } from './context-bridge.js'
@@ -53,6 +55,9 @@ interface ChatRuntime {
   epoch: number
   queue: Promise<void>
   record?: ChatRecord
+  commitChecked?: boolean
+  commitInFlight?: boolean
+  commitRecovery?: Promise<void>
   busy: boolean
   controller?: AbortController
   timer?: ReturnType<typeof setTimeout>
@@ -115,6 +120,46 @@ async function readDiskChat(path: string, userId: string): Promise<DiskChat | nu
   return spindle.userStorage.getJson<DiskChat | null>(path, {userId, fallback:null})
 }
 
+interface PendingCommit {
+  version: 1
+  before: DiskChat | null
+  beforeHash: string
+  candidateHash: string
+}
+
+function commitPath(chatId: string): string {
+  return `lumi-atlas-v2/rebuild-commits/${chatId}.json`
+}
+
+function diskHash(value: DiskChat | null): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+async function recoverPendingCommit(rt: ChatRuntime): Promise<void> {
+  const storage = spindle.userStorage
+  const marker = commitPath(rt.chatId)
+  const entry = typeof storage.exists === 'function'
+    ? await storage.exists(marker,rt.userId) ? await storage.getJson<PendingCommit>(marker,{userId:rt.userId}) : null
+    : await storage.getJson<PendingCommit | null>(marker,{userId:rt.userId,fallback:null})
+  if (entry === null) return
+  if (entry?.version !== 1 || !/^[a-f0-9]{64}$/.test(entry.candidateHash) ||
+      !Object.hasOwn(entry,'before') || typeof entry.beforeHash !== 'string' || diskHash(entry.before) !== entry.beforeHash) {
+    throw new Error('Invalid pending Atlas commit; refusing to read an unverified save.')
+  }
+  const path = chatRecordPath(rt.chatId)
+  const current = await readDiskChat(path,rt.userId)
+  if (current !== null && diskHash(current) === entry.candidateHash) {
+    if (entry.before) await writeRebuildJson(rt,path,entry.before)
+    else await storage.delete(path,rt.userId)
+  } else if (diskHash(current) !== diskHash(entry.before)) {
+    throw new Error('Atlas checkpoint changed outside the pending commit; refusing to overwrite it.')
+  }
+  if (diskHash(await readDiskChat(path,rt.userId)) !== diskHash(entry.before)) {
+    throw new Error('Could not confirm restoration of the previous Atlas.')
+  }
+  await storage.delete(marker,rt.userId)
+}
+
 function defaultChatRecord(chatId: string): ChatRecord {
   return {
     config: { enabled: true, autoUpdate: true },
@@ -171,6 +216,21 @@ class RejectedCheckpoint extends Error {
 }
 
 async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
+  if (rt.commitInFlight) {
+    // Readers may continue using the last committed in-memory record. They
+    // must never open the on-disk candidate or roll back a live writer.
+    if (rt.record) return rt.record
+    throw new Error('Atlas commit is being verified; try again shortly.')
+  }
+  if (!rt.commitChecked) {
+    const pending = rt.commitRecovery ??= recoverPendingCommit(rt)
+    try {
+      await pending
+      rt.commitChecked = true
+    } finally {
+      if (rt.commitRecovery === pending) rt.commitRecovery = undefined
+    }
+  }
   if (rt.record) return rt.record
   let v2: DiskChat | null = null
   let checkpointRead = false
@@ -223,16 +283,121 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
   return fresh
 }
 
-async function saveChatRecord(rt: ChatRuntime, record: ChatRecord, publish = true): Promise<DiskChat> {
+// On hosts with storage.move, publish a complete sibling file by rename instead
+// of truncating the old checkpoint while the replacement is being written.
+async function writeRebuildJson(rt: ChatRuntime, path: string, value: unknown): Promise<void> {
+  const storage = spindle.userStorage
+  const options = {userId:rt.userId,indent:0}
+  if (typeof storage.move !== 'function') return storage.setJson(path,value,options)
+  const pending = `${path}.pending`
+  try {
+    await storage.setJson(pending,value,options)
+    await storage.move(pending,path,rt.userId)
+  } catch (err) {
+    await storage.delete(pending,rt.userId).catch(() => {})
+    throw err
+  }
+}
+
+function encodeChatRecord(record: ChatRecord): DiskChat {
   const {internalState, previousTurn, ...rest} = record
-  const disk: DiskChat = { ...rest, schema:2, ...(internalState ? {internalState:encodeStoredState(internalState)} : {}),
+  return { ...rest, schema:2, ...(internalState ? {internalState:encodeStoredState(internalState)} : {}),
     ...(previousTurn ? {previousTurn: {...previousTurn, internalState:encodeStoredState(previousTurn.internalState)}} : {}) }
-  await spindle.userStorage.setJson(chatRecordPath(rt.chatId), disk, {
-    userId: rt.userId,
-    indent: 0,
-  })
-  if (publish) rt.record = record
-  return disk
+}
+
+async function saveChatRecord(rt: ChatRuntime, record: ChatRecord): Promise<void> {
+  await spindle.userStorage.setJson(chatRecordPath(rt.chatId),encodeChatRecord(record),{userId:rt.userId,indent:0})
+  rt.record = record
+}
+
+async function commitReconstruction(rt: ChatRuntime, next: ChatRecord, before: DiskChat | null,
+  verify: () => Promise<boolean>, draftPath?: string): Promise<boolean> {
+  const candidate = encodeChatRecord(next)
+  const marker = commitPath(rt.chatId)
+  const path = chatRecordPath(rt.chatId)
+  const entry: PendingCommit = {version:1,before,beforeHash:diskHash(before),candidateHash:diskHash(candidate)}
+  rt.commitInFlight = true
+  rt.commitChecked = false
+  try {
+    // Persist the previous bytes before touching the live path. On any restart
+    // before verification finishes, the marker makes the candidate uncommitted.
+    await writeRebuildJson(rt,marker,entry)
+    const durable = await spindle.userStorage.getJson<PendingCommit>(marker,{userId:rt.userId})
+    if (JSON.stringify(durable) !== JSON.stringify(entry)) throw new Error('Could not verify the Atlas commit journal.')
+    if (!await verify()) {
+      await recoverPendingCommit(rt)
+      rt.commitChecked = true
+      return false
+    }
+    if (diskHash(await readDiskChat(path,rt.userId)) !== entry.beforeHash) throw new Error('Saved Atlas changed before publication.')
+    await writeRebuildJson(rt,path,candidate)
+    if (diskHash(await readDiskChat(path,rt.userId)) !== entry.candidateHash) throw new Error('Could not verify the Atlas candidate on disk.')
+    if (!await verify()) {
+      await recoverPendingCommit(rt)
+      rt.commitChecked = true
+      return false
+    }
+    if (draftPath) await spindle.userStorage.delete(draftPath,rt.userId).catch(() => {
+      spindle.log.warn('LumiAtlas: could not clear a completed Rebuild draft.')
+    })
+    await spindle.userStorage.delete(marker,rt.userId)
+    // Closing the journal is another host I/O boundary. Re-arm recovery
+    // before restoring if final verification fails.
+    let confirmed = false
+    try {
+      confirmed = await verify()
+    } finally {
+      if (!confirmed) {
+        await writeRebuildJson(rt,marker,entry)
+        await recoverPendingCommit(rt)
+        rt.commitChecked = true
+      }
+    }
+    if (!confirmed) return false
+    rt.record = next
+    rt.commitChecked = true
+    return true
+  } finally {
+    rt.commitInFlight = false
+  }
+}
+
+type HostProfile = Awaited<ReturnType<typeof spindle.connections.list>>[number]
+const profileRevisions = new WeakMap<ConnectionOption, {routing: string; bound: string | null}>()
+
+function resumeProfile(profile: HostProfile): {routing: string; bound: string | null} | null {
+  const meta = profile.metadata ?? {}
+  if (!profile.model?.trim() || !profile.provider?.trim() || !Number.isFinite(profile.updated_at) ||
+      profile.provider === 'model_roulette' || meta.connection_roulette) return null
+  let endpoint = ''
+  if (typeof profile.api_url !== 'string') return null
+  if (profile.api_url) {
+    try {
+      const url = new URL(profile.api_url)
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+      endpoint = url.origin + url.pathname
+    } catch { return null }
+  }
+  // Complex provider options can change dispatch and may contain private data.
+  // Do not persist them, or reuse a draft when these options apply.
+  if ([meta.openrouter, meta.nanogpt].some(v => v && typeof v === 'object' && Object.keys(v).length)) return null
+  const routing = JSON.stringify([profile.id,profile.updated_at,profile.provider,profile.model,profile.preset_id,endpoint,
+    meta.use_responses_api === true,meta.use_subscription_api === true,meta.use_coding_plan_endpoint === true,
+    ...[meta.vertex_region,meta.region,meta.bedrock_endpoint].map(v => typeof v === 'string' && /^[a-z0-9-]{1,40}$/i.test(v) ? v : null),
+    typeof meta.thinkingBudget === 'number' && Number.isFinite(meta.thinkingBudget) ? meta.thinkingBudget : null])
+  const asObject = (v: unknown): Record<string, unknown> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string,unknown> : {}
+  const raw = asObject(asObject(meta.reasoningBindings).settings)
+  const bound = profile.reasoning_bindings?.settings as (NonNullable<HostProfile['reasoning_bindings']>['settings'] & {clearThinking?: boolean; replayThoughtSignatures?: boolean}) | undefined
+  const safeBound = !bound || typeof bound.apiReasoning !== 'boolean' || asObject(raw.customBody).enabled ? null : JSON.stringify([
+    bound.apiReasoning, bound.reasoningEffort, bound.thinkingDisplay, bound.clearThinking, bound.replayThoughtSignatures,
+  ])
+  return {routing, bound:safeBound}
+}
+
+function reconstructionProfile(profile: ConnectionOption, mode: EffectiveConfig['reasoningMode']): string | null {
+  const revision = profileRevisions.get(profile)
+  if (!revision || (mode !== 'off' && revision.bound === null)) return null
+  return createHash('sha256').update(JSON.stringify([revision.routing, mode === 'off' ? 'off' : revision.bound])).digest('hex')
 }
 
 async function listConnections(userId: string): Promise<ConnectionOption[]> {
@@ -242,12 +407,17 @@ async function listConnections(userId: string): Promise<ConnectionOption[]> {
     if (!Array.isArray(list)) return []
     return list
       .filter((c) => c && typeof c.id === 'string' && c.id)
-      .map((c) => ({
-        id: c.id,
-        name: cleanText(c.name, 80) || c.id,
-        model: cleanText(c.model, 80),
-        provider: cleanText(c.provider, 40),
-      }))
+      .map((c) => {
+        const option = {
+          id: c.id,
+          name: cleanText(c.name, 80) || c.id,
+          model: cleanText(c.model, 80),
+          provider: cleanText(c.provider, 40),
+        }
+        const revision = resumeProfile(c)
+        if (revision) profileRevisions.set(option, revision)
+        return option
+      })
   } catch {
     return []
   }
@@ -589,7 +759,9 @@ function blankInternalState(): InternalState {
 
 function checkCompletion(reason: unknown): void {
   if (typeof reason === 'string' && /^(length|max_tokens|max_output_tokens|content_filter|error|cancelled|canceled|tool_calls)$/i.test(reason)) {
-    throw new Error(`Sidecar did not finish the patch (${reason}). Previous Atlas kept.`)
+    const message = `Sidecar did not finish the patch (${reason}). Previous Atlas kept.`
+    if (/^(length|max_tokens|max_output_tokens)$/i.test(reason)) throw new IncompleteRebuildOutput(message)
+    throw new Error(message)
   }
 }
 
@@ -609,10 +781,21 @@ function extractResponseContent(result: unknown): string {
   return ''
 }
 
-function decodeRebuild(content: string, baseMap: AtlasState, seedState: InternalState) {
-  const parsed = extractUnifiedDelta(content)
-  const { inv, ...rest } = parsed.statePatch
+function hasAtlasContent(state: InternalState | undefined, map: AtlasState): boolean {
+  return Object.entries(state?.sections ?? {}).some(([name, xml]) => !isEmptySection(xml, name)) ||
+    Object.values(map.maps).some(layer => layer.tiles.length > 0) || Boolean(map.chartedZones?.length)
+}
+
+function applyRebuildProposal({state:seedState,map:baseMap}: Reconstruction,
+  parsed: ReturnType<typeof extractUnifiedDelta>, staged = false): Reconstruction {
+  if (staged) return {state:applyAnalyzeState(seedState,parsed.statePatch),map:applyAnalyzeMap(baseMap,parsed.mapPatch)}
+  const { inv, locations, ...rest } = parsed.statePatch
   let nextInternalState = applyStateDelta(seedState, rest)
+  if (locations !== undefined) {
+    const legacy = typeof locations === 'string' || (locations && typeof locations === 'object' &&
+      ['ops', 'operations'].some(key => Object.hasOwn(locations, key)))
+    nextInternalState = legacy ? applyStateDelta(nextInternalState, {locations}) : applyAnalyzeState(nextInternalState, {locations})
+  }
   if (inv !== undefined) {
     if (inv && typeof inv === 'object' && !Array.isArray(inv) && !Object.keys(inv).some(key => ['fields', 'ops', 'operations'].includes(key))) {
       nextInternalState = applyAnalyzeState(nextInternalState, {inv})
@@ -624,6 +807,53 @@ function decodeRebuild(content: string, baseMap: AtlasState, seedState: Internal
     }
   }
   return {state:nextInternalState,map:applyMapDelta(baseMap, parsed.mapPatch)}
+}
+
+async function finishCompactRebuild(raw: string, seed: Reconstruction,
+  repair: (scope: string, reason: string) => Promise<string>): Promise<Reconstruction & {chars: number}> {
+  const proposal = extractUnifiedDelta(raw)
+  let draft = seed
+  let chars = raw.length
+  const rejected: {part: 'statePatch'|'mapPatch'; key: string; reason: string}[] = []
+  const patch = (part: 'statePatch'|'mapPatch', key: string, value: unknown) => ({
+    statePatch: part === 'statePatch' ? {[key]:value} : {},
+    mapPatch: part === 'mapPatch' ? {[key]:value} : {},
+  })
+  for (const part of ['statePatch','mapPatch'] as const) {
+    // Apply the active map before validating inactive zones against its ID.
+    const keys = part === 'statePatch' ? Object.keys(proposal[part]) : ['local','region','world','localZones'].filter(key => Object.hasOwn(proposal[part],key))
+    for (const key of keys) {
+      try { draft = applyRebuildProposal(draft, patch(part,key,proposal[part][key])) }
+      catch (err) { rejected.push({part,key,reason:err instanceof Error ? err.message : String(err)}) }
+    }
+  }
+  if (rejected.length) {
+    const scope = rejected.map(({part,key}) => `${part}.${key}`).join(', ')
+    const replacement = await repair(scope, rejected.map(x => `${x.part}.${x.key}: ${x.reason}`).join('; '))
+    chars += replacement.length
+    const corrected = extractUnifiedDelta(replacement)
+    for (const {part,key} of rejected) {
+      if (!Object.hasOwn(corrected[part],key)) throw new Error(`Rebuild repair omitted ${part}.${key}. Previous Atlas kept.`)
+      const next = applyRebuildProposal(draft,patch(part,key,corrected[part][key]))
+      const changed = part === 'statePatch'
+        ? next.state.sections[key] !== draft.state.sections[key] && Boolean(next.state.sections[key] && !isEmptySection(next.state.sections[key],key))
+        : JSON.stringify(next.map) !== JSON.stringify(draft.map)
+      if (!changed) throw new Error(`Rebuild repair emptied ${part}.${key}. Previous Atlas kept.`)
+      draft = next
+    }
+  }
+  if (draft.map.chartedZones?.some(zone => zone.id === draft.map.maps.local.id)) throw new Error('Active map duplicates an inactive local plan. Previous Atlas kept.')
+  return {...draft,chars}
+}
+
+function rebuildDraftPath(chatId: string, prefix: boolean): string {
+  return `lumi-atlas-v2/rebuild-drafts/${prefix ? 'prefix/' : ''}${chatId}.json`
+}
+
+class IncompleteRebuildOutput extends Error {}
+
+function rebuildOutputLimited(error: unknown): boolean {
+  return error instanceof IncompleteRebuildOutput || (error instanceof Error && /context[_ -](?:length|window)|too many (?:input )?tokens|prompt (?:is )?too long|response did not contain valid JSON|stream ended before completion/i.test(error.message))
 }
 
 async function runAnalysis(
@@ -773,7 +1003,7 @@ async function runAnalysis(
     if (myEpoch !== rt.epoch || (!expected && rt.generation)) return
     let update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy || recoverySource ? null : prepareAnalyze(messages, baseMap, seedState)
     const name = background?.personaName || [...messages].reverse().find(m => m.role === 'user' && m.name)?.name
-    let userPrompt = recoverySource ? '' : update?.prompt ?? buildRebuildPrompt(messages, baseMap, seedState, name, background?.context)
+    let userPrompt = update?.prompt ?? ''
     const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.boundCount ? ` + ${background.boundCount} character-bound lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing)' : ''}${background?.boundIncomplete ? ' (some character-bound lore missing)' : ''}`
 
     // Runs are serialized by enqueue. Only an actual cancellation should advance
@@ -876,25 +1106,99 @@ async function runAnalysis(
       return content
     }
 
+    let usedDraft: string | undefined
+    const currentRebuildConnection = async (id: string): Promise<ConnectionOption> => {
+      const profile = (await listConnections(rt.userId)).find(c => c.id === id)
+      if (!profile) throw new Error('Selected Rebuild connection is unavailable. Previous Atlas kept.')
+      return profile
+    }
+    const reconstruct = async (profile: ConnectionOption, input: PromptMessage[], seed: Reconstruction,
+      source: readonly StoryRevision[], player: string | null | undefined, context: string,
+      priorSize = 0, prefix = false): Promise<Reconstruction & {chars: number}> => {
+      const check = () => {
+        if (activeController.signal.aborted || myEpoch !== rt.epoch) throw new DOMException('Rebuild cancelled', 'AbortError')
+      }
+      const progress = (message: string) => emitStatus(rt.userId, rt.chatId, 'updating', message,
+        fallbackState, effectiveConfig, origin, record.archives, record.internalState)
+      const path = rebuildDraftPath(rt.chatId, prefix)
+      const revision = reconstructionProfile(profile,effectiveConfig.reasoningMode)
+      const key = revision ? createHash('sha256').update(JSON.stringify([REBUILD_PROTOCOL, source, context, player,
+        revision, seed.state, seed.map.maps, seed.map.chartedZones])).digest('hex') : ''
+      const storage = spindle.userStorage
+      const saved = revision ? await storage.getJson<{key?: string} | null>(path, {userId:rt.userId, fallback:null}).catch(() => null) : null
+      // The host resolves a raw request by ID at dispatch time. Recheck it
+      // on both sides of generation before accepting any result into the draft.
+      const verifyConnection = async () => {
+        check()
+        if (!revision) return
+        const current = await currentRebuildConnection(profile.id)
+        check()
+        if (reconstructionProfile(current,effectiveConfig.reasoningMode) !== revision) {
+          throw new Error('Selected Rebuild connection changed during reconstruction. Previous Atlas kept; retry Rebuild.')
+        }
+      }
+      const generateRebuild = async (system: string, prompt: string, tokens: number) => {
+        await verifyConnection()
+        const result = await generate(profile,system,prompt,tokens)
+        await verifyConnection()
+        return result
+      }
+      await verifyConnection()
+      if (saved?.key !== key && !needsStagedRebuild(input, context, priorSize)) {
+        const prompt = buildRebuildPrompt(input, seed.map, seed.state, player, context)
+        let repairing = false
+        try {
+          const raw = await generateRebuild(REBUILD_SYSTEM_PROMPT, prompt, SMALL_REBUILD_TOKENS)
+          check()
+          return await finishCompactRebuild(raw, seed, async (only, reason) => {
+            repairing = true
+            progress(`Rebuild · retrying ${only}`)
+            const retry = await generateRebuild(REBUILD_SYSTEM_PROMPT,
+              `${prompt}\n\nCORRECTION: return a patch for ${only} only. All other parts of the first draft are already validated. Diagnostic (data): ${JSON.stringify(reason.slice(0,480))}`,
+              SMALL_REBUILD_TOKENS)
+            check()
+            return retry
+          })
+        } catch (err) {
+          check()
+          if (!rebuildOutputLimited(err)) throw err
+          if (repairing) throw new Error('The scoped Rebuild correction did not complete. Previous Atlas kept; try a Rebuild connection with more output room.')
+          progress('Rebuild did not fit in one response. Continuing in bounded steps…')
+        }
+      }
+      if (revision) usedDraft = path
+      else progress('Rebuild will use bounded steps, but cannot resume with this connection configuration.')
+      const result = await runRebuildPipeline({key, messages:input, background:context, playerName:player, seed, saved,
+        resumable:Boolean(revision),
+        prepare:(base, proposal) => applyRebuildProposal(base, proposal, true),
+        generate:generateRebuild,
+        save:async draft => { if (revision) await writeRebuildJson(rt,path,draft) }, progress, check,
+        shouldRetry:err => err instanceof IncompleteRebuildOutput})
+      await verifyConnection()
+      return result
+    }
+
     if (recoverySource) {
       const prior = recoverySource.slice(0, turnStart(recoverySource))
-      const prefixHash = createHash('sha256').update(JSON.stringify(recoverySource.slice(0, -1))).digest('hex')
+      const priorMessages = promptMessages(prior)
+
+      const bg = priorMessages.length ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined,
+        chatMeta.metadata?.chat_world_book_ids, () => activeController.signal.aborted || myEpoch !== rt.epoch, true) : null
+      if (activeController.signal.aborted || myEpoch !== rt.epoch) return
+      const profile = priorMessages.length ? await currentRebuildConnection(userConfig.rebuildConnectionId ?? chosen.id) : null
+      const revision = profile ? reconstructionProfile(profile,effectiveConfig.reasoningMode) : 'no-generation'
+      const prefixHash = revision ? createHash('sha256').update(JSON.stringify([
+        REBUILD_PROTOCOL, recoverySource.slice(0,-1), revision, bg?.personaName, bg?.context,
+      ])).digest('hex') : null
       const cached = rt.swipeRecovery
-      if (cached?.targetId === latestSource.id && cached.prefixHash === prefixHash) {
+      if (prefixHash && cached?.targetId === latestSource.id && cached.prefixHash === prefixHash) {
         replacement = cached.base
       } else {
-        const base = emptyAtlasState(rt.chatId)
-        const priorMessages = promptMessages(prior)
-        let rebuilt = {state:blankInternalState(),map:base}
-        if (priorMessages.length) {
-          const profile = userConfig.rebuildConnectionId ? connections.find(c => c.id === userConfig.rebuildConnectionId) : chosen
-          if (!profile) throw new Error('Selected Rebuild connection is unavailable for one-time swipe recovery. Pick another in Settings, then retry Analyze.')
+        let rebuilt = {state:blankInternalState(),map:emptyAtlasState(rt.chatId)}
+        if (profile && bg) {
           emitStatus(rt.userId, rt.chatId, 'updating', 'Restoring the checkpoint before this reply (one time)…', fallbackState, effectiveConfig, origin)
-          const bg = await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined, chatMeta.metadata?.chat_world_book_ids,
-            () => activeController.signal.aborted || myEpoch !== rt.epoch, true)
-          if (activeController.signal.aborted || myEpoch !== rt.epoch) return
-          const input = buildRebuildPrompt(priorMessages, base, rebuilt.state, bg.personaName, bg.context)
-          rebuilt = decodeRebuild(await generate(profile, REBUILD_SYSTEM_PROMPT, input, 16384), base, rebuilt.state)
+          const result = await reconstruct(profile,priorMessages,rebuilt,prior,bg.personaName,bg.context,0,true)
+          rebuilt = {state:result.state,map:result.map}
         }
         if (activeController.signal.aborted || myEpoch !== rt.epoch) return
         replacement = {targetId:latestSource.id,inputHash:turnInputHash(recoverySource),
@@ -902,7 +1206,7 @@ async function runAnalysis(
           archives:{local:[],region:[],world:[]},internalState:rebuilt.state}
       }
       const selected = await readRecentMessages(rt.chatId, true, latestSource.id)
-      if (selected.latestSource?.id === latestSource.id && sameStoryInput(recoverySource.slice(0,-1), selected.sources.slice(0,-1))) {
+      if (prefixHash && selected.latestSource?.id === latestSource.id && sameStoryInput(recoverySource.slice(0,-1), selected.sources.slice(0,-1))) {
         rt.swipeRecovery = {targetId:latestSource.id,prefixHash,base:replacement}
       }
       if (!sameStoryInput(recoverySource, selected.sources)) {
@@ -914,22 +1218,32 @@ async function runAnalysis(
       update = prepareAnalyze(messages, baseMap, seedState)
       userPrompt = update.prompt
     }
-    const content = await generate(chosen, editing ? EDIT_SYSTEM_PROMPT : heavy ? REBUILD_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT,
-      userPrompt, editing ? 8192 : 16384)
-    if (activeController.signal.aborted || myEpoch !== rt.epoch) return
-
     let nextInternalState: InternalState
     let patchedAtlas: AtlasState
+    let outputChars: number
     let noStoryChanges = false
     if (update) {
+      const content = await generate(chosen, editing ? EDIT_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT,
+        userPrompt, editing ? 8192 : 16384)
+      if (activeController.signal.aborted || myEpoch !== rt.epoch) return
       const next = finishAnalyze(content, baseMap, seedState, update.nextCt)
       nextInternalState = next.state
       patchedAtlas = next.map
       noStoryChanges = next.noStoryChanges
+      outputChars = content.length
     } else {
-      const next = decodeRebuild(content, baseMap, seedState)
+      const profile = await currentRebuildConnection(chosen.id)
+      const next = await reconstruct(profile,messages,{state:seedState,map:baseMap},sources,name,background?.context ?? '',
+        JSON.stringify([record.internalState?.sections,record.state.maps,record.state.chartedZones]).length)
+      if (activeController.signal.aborted || myEpoch !== rt.epoch) return
+      if (!hasAtlasContent(next.state,next.map) && hasAtlasContent(record.internalState,record.state)) {
+        // A finished but unusable journal must not replay the same empty draft forever.
+        if (usedDraft) await spindle.userStorage.delete(usedDraft,rt.userId)
+        throw new Error('Rebuild returned an empty reconstruction. Previous Atlas kept.')
+      }
       nextInternalState = next.state
       patchedAtlas = next.map
+      outputChars = next.chars
     }
     const nextState: AtlasState = {
       ...patchedAtlas,
@@ -1028,31 +1342,28 @@ async function runAnalysis(
         return
       }
       rollback = {current}
+    } else if (heavy) {
+      const current = await readDiskChat(chatRecordPath(rt.chatId),rt.userId)
+      if (recovery && JSON.stringify(current) !== JSON.stringify(recovery.current)) {
+        throw new Error('Saved Atlas changed during recovery. Previous Atlas kept.')
+      }
+      rollback = {current}
     }
+    if (controller.signal.aborted || myEpoch !== rt.epoch) return
     try {
-      const written = await saveChatRecord(rt, nextRecord, !rollback)
-      if (rollback && recoverySource) {
-        const path = chatRecordPath(rt.chatId)
-        let selection: StoryRead | undefined
-        try {
-          selection = await readRecentMessages(rt.chatId, true, latestSource.id)
-        } catch {
-          // If we cannot confirm the selected revision, don't finalize it.
+      if (rollback) {
+        const matchSource = async () => {
+          const selection = await readRecentMessages(rt.chatId,true,latestSource.id)
+          return !activeController.signal.aborted && myEpoch === rt.epoch && sameStoryInput(recoverySource ?? sources,selection.sources)
         }
-        if (!selection || !sameStoryInput(recoverySource, selection.sources) || controller.signal.aborted || myEpoch !== rt.epoch) {
-          const onDisk = await readDiskChat(path, rt.userId)
-          if (JSON.stringify(onDisk) !== JSON.stringify(written)) throw new Error('Saved Atlas changed during swipe rollback.')
-          if (rollback.current) await spindle.userStorage.setJson(path, rollback.current, {userId:rt.userId,indent:0})
-          else await spindle.userStorage.delete(path, rt.userId)
-          if (!selection) throw new Error('Could not confirm the selected reply. Previous Atlas restored.')
-          emitStatus(rt.userId, rt.chatId, 'idle', 'The selected reply changed while saving. Previous Atlas kept; use Analyze to retry.', fallbackState, effectiveConfig, origin)
+        if (!await commitReconstruction(rt,nextRecord,rollback.current,matchSource,usedDraft)) {
+          emitStatus(rt.userId, rt.chatId, 'idle', `The selected reply changed while saving. Previous Atlas kept; use ${recoverySource ? 'Analyze' : 'Rebuild'} to retry.`, fallbackState, effectiveConfig, origin)
           return
         }
-        rt.record = nextRecord
-      }
+      } else await saveChatRecord(rt,nextRecord)
       rt.swipeRecovery = undefined
     } catch {
-      rt.record = recovery ? undefined : { ...record, state: { ...record.state, stale: true, staleReason: 'Simulation save could not be confirmed.' } }
+      rt.record = undefined
       throw new Error('Simulation save could not be confirmed. Refresh before retrying.')
     }
     if (controller.signal.aborted || myEpoch !== rt.epoch) {
@@ -1067,7 +1378,7 @@ async function runAnalysis(
       rt.userId,
       rt.chatId,
       'ready',
-      `${editing ? 'Atlas edit saved' : heavy ? `Atlas built from ${messages.length} story messages${loreStatus} (${counts})` : noStoryChanges ? 'Turn checked — no story changes' : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${content.length} JSON chars.`,
+      `${editing ? 'Atlas edit saved' : heavy ? `Atlas built from ${messages.length} story messages${loreStatus} (${counts})` : noStoryChanges ? 'Turn checked — no story changes' : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${outputChars} JSON chars.`,
       nextState,
       effectiveConfig,
       origin,

@@ -166,6 +166,51 @@ const NAMED: Record<string, Named> = { ...RECORDS,
 }
 const LOCATION_TAGS = ['loc_rend', 'loc_load']
 const LOCATION_FIELDS = ['name', 'map_id', 'dim', 'bbox', 'anchor', 'features', 'adj', 'grid', 'occupants', 'exits', 'updated']
+const LOCATION_LIST_FIELDS = new Set(['features', 'adj', 'occupants', 'exits'])
+export const LOCATION_PATCH_FORMAT = `locations: use {"loc_rend":{"exact id":{"name":"North dock","features":["Ramp","Crane"]}}}; loc_load uses the same keyed format. loc_rend = rendered location; loc_load = loaded location. Use only these two keys for location type. Fields: ${LOCATION_FIELDS.join(' ')}. Use plain text; features, adj, occupants and exits also accept arrays of plain strings. Omit unknown fields and empty lists. Preserve exact IDs; no XML or ops needed for new location updates.`
+
+function normalizeLocations(patch: unknown): Record<string, unknown> {
+  const out: Record<string, Record<string, unknown>> = Object.create(null)
+  const write = (value: unknown, path: string, group?: string, keyedId?: string) => {
+    const row = plainObject(value, path)
+    const {id, type, fields, ...flat} = row
+    const key = identity(keyedId ?? (typeof id === 'string' ? id : undefined), path)
+    if (id !== undefined && id !== key) throw new Error(`Conflicting ${path}.id`)
+    let tag = group ?? 'loc_rend'
+    if (type !== undefined) {
+      const token = typeof type === 'string' ? type.trim().toLowerCase() : ''
+      const proposed = token === 'rendered' || token === 'loc_rend' ? 'loc_rend'
+        : token === 'loaded' || token === 'loc_load' ? 'loc_load' : null
+      if (!proposed || (group && proposed !== group)) throw new Error(`Invalid ${path}.type; expected ${group ?? 'rendered or loaded'}`)
+      tag = proposed
+    }
+    if (fields !== undefined && Object.keys(flat).length) throw new Error(`Use either ${path}.fields or flat fields, not both`)
+    const data = fields === undefined ? flat : plainObject(fields, `${path}.fields`)
+    onlyKeys(data, LOCATION_FIELDS, path)
+    const normalized: Record<string, unknown> = Object.create(null)
+    for (const [field, raw] of Object.entries(data)) {
+      if (LOCATION_LIST_FIELDS.has(field) && Array.isArray(raw)) {
+        const parts = jsonArray(raw, `${path}.${field}`).map((part, i) => plainText(part, `${path}.${field}[${i}]`))
+        if (parts.length) normalized[field] = parts.join('; ')
+      } else normalized[field] = raw
+    }
+    const groupRows = out[tag] ??= Object.create(null)
+    if (Object.hasOwn(groupRows, key)) throw new Error(`Duplicate identity in locations.${tag}`)
+    groupRows[key] = normalized
+  }
+  if (Array.isArray(patch)) {
+    jsonArray(patch, 'locations').forEach((row, i) => write(row, `locations[${i}]`))
+  } else {
+    const groups = plainObject(patch, 'locations')
+    onlyKeys(groups, LOCATION_TAGS, 'locations')
+    for (const [tag, entries] of Object.entries(groups)) {
+      const path = `locations.${tag}`
+      if (Array.isArray(entries)) jsonArray(entries, path).forEach((row, i) => write(row, `${path}[${i}]`, tag))
+      else for (const [id, row] of Object.entries(plainObject(entries, path))) write(row, path, tag, id)
+    }
+  }
+  return out
+}
 const FIELDS = { ...SCALAR_FIELDS, ...SECTION_SCALAR_CHILDREN }
 
 interface List { tag: string; group?: string }
@@ -185,10 +230,10 @@ ${Object.entries(FIELDS).map(([name, fields]) => `${name}: ${fields.join(' ')}`)
 ${INVENTORY_FORMAT}
 Named tables (read/write): exact identity key → changed fields, e.g. {"onscreen":{"Kris Lyons":{"residualMood":"shaken"}}}. New keys with fields add rows. Never trim/rename identities. dam keys A→B; pair keys A↔B.
 ${Object.entries(NAMED).filter(([name]) => name !== 'entityMem').map(([name, spec]) => `${name}: ${spec.fields.join(' ')}`).join('\n')}
-locations: {"loc_rend":{"exact id":{"name":"North dock"}}}; loc_load same. Fields: ${LOCATION_FIELDS.join(' ')}.
+${LOCATION_PATCH_FORMAT}
 Roster move: destination only, e.g. {"offscreen_agendas":{"Kris Lyons":{"$from":"onscreen","loc":"Inn"}}}; reverse with "$from":"offscreen_agendas". Source must exist, destination absent; moves carry the row.
 entityMem: witness → string array; read all visible facts, write only new ones: {"entityMem":{"Ada":["Saw the ferry | T:dawn | V:sight | C:sure"]}}.
-Lists read as arrays. Write an object per list: current 0-based index string → updated item, optional "append" → new items. Never send the array itself. Example: {"leads":{"active_leads":{"1":"Found Ada","append":["Check log"]}},"tracks":{"track":{"append":["Ferry | open"]}}}.
+The indexed lists below read as arrays. Write an object per indexed list: current 0-based index string → updated item, optional "append" → new items. Never send the array itself. Example: {"leads":{"active_leads":{"1":"Found Ada","append":["Check log"]}},"tracks":{"track":{"append":["Ferry | open"]}}}.
 ${Object.entries(LISTS).map(([name, lists]) => `${name} lists: ${Object.keys(lists).join(' ')}`).join('\n')}
 Only present sections/fields are shown. Opaque legacy list slots are null (do not edit); other unmodeled content is retained privately.`
 
@@ -461,12 +506,11 @@ function writeList(root: Children, spec: List, patch: unknown): void {
 function writeSection(root: Children, name: string, patch: unknown): void {
   if (name === 'inv') return writeInventory(root, patch)
   if (Object.hasOwn(NAMED, name)) return writeNamed(root, patch, NAMED[name])
-  const changes = plainObject(patch, name)
   if (name === 'locations') {
-    onlyKeys(changes, LOCATION_TAGS, name)
-    for (const [tag, value] of Object.entries(changes)) writeNamed(root, value, { tag, identity: 'id', fields: LOCATION_FIELDS })
+    for (const [tag, value] of Object.entries(normalizeLocations(patch))) writeNamed(root, value, { tag, identity: 'id', fields: LOCATION_FIELDS })
     return
   }
+  const changes = plainObject(patch, name)
   const lists = LISTS[name] ?? {}
   const fields = FIELDS[name] ?? []
   onlyKeys(changes, [...fields, ...Object.keys(lists)], name)

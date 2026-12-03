@@ -7,6 +7,36 @@ const configKey = 'lumi-atlas-v1/config.json'
 const legacyKey = `lumi-atlas-v1/chats/${chat}.json`
 const jsonKey = `lumi-atlas-v2/chats/${chat}.json`
 const quiet = { statePatch: {}, mapPatch: {} }
+const draftKey = `lumi-atlas-v2/rebuild-drafts/${chat}.json`
+const commitKey = `lumi-atlas-v2/rebuild-commits/${chat}.json`
+const longRows = () => Array.from({length:72}, (_, i) => msg(`long${i}`, i % 2 ? 'assistant' : 'user',
+  `${i === 0 ? 'Opening facts: Ferry Guild.' : i === 37 ? 'Middle facts: Reed Bank.' : i === 71 ? 'Current reply: North Dock.' : `Scene ${i}.`} ${'Unrelated scene prose. '.repeat(72)}`))
+
+function stagedFixture(stopAt?: string) {
+  const seen: {stage: string; chars: number; output: number; text: string}[] = []
+  return {seen, stream: async function* (request: Bag) {
+    const text: string = request.messages[1].content
+    const stage = request.messages[0].content.match(/^LumiAtlas Rebuild step: ([\w:-]+)/)?.[1] ?? 'monolith'
+    const title = stage.startsWith('evidence:') ? 'evidence' : stage.replace(/:\d+$/, '')
+    if (title === stopAt) throw new Error('Connection interrupted')
+    const mapPatch = title === 'map:region' ? {region:{id:'river',name:'River',tiles:[{id:'bank',name:'Reed Bank'}]}} : {}
+    const names: string[] = JSON.parse(text.match(/Validated cast \(JSON\): (\[[^\n]*?\])\./)?.[1] ?? '[]')
+    const cast = (row: (i:number) => unknown) => Object.fromEntries(Array.from({length:36}, (_, i) => i)
+      .filter(i => !names.length || names.includes(`Actor ${i}`)).map(i => [`Actor ${i}`,row(i)]))
+    const statePatch = title === 'state:entity_state' ? {entity_state:cast(i => ({persona:`Profile ${i}. ${'Observed trait '.repeat(45)}`}))}
+      : title === 'state:thoughts' ? {thoughts:cast(i => ({tQ1:`Thought ${i}. ${'Relevant inference '.repeat(36)}`}))}
+      : title === 'state:entityMem' ? {entityMem:cast(i => [`Memory ${i}. ${'Remembered event '.repeat(42)}`])}
+      : title === 'state:rosters' ? {offscreen_agendas:cast(() => ({loc:'Reed Bank'}))}
+      : title === 'state:world-inventory' ? {world:{time:'Dusk',loc:'North Dock'}} : {}
+    const data = title === 'evidence' ? {facts:['Opening facts: Ferry Guild.', 'Middle facts: Reed Bank.', 'Current reply: North Dock.'].filter(m => text.includes(m))}
+      : title === 'plans' ? {sites:[{id:'north-dock',name:'North Dock'}]}
+      : title === 'plan:north-dock' ? {statePatch:{},mapPatch:{localZones:[{id:'north-dock',name:'North Dock',tiles:[{id:'entrance',name:'Entrance'}]}]}}
+      : {statePatch,mapPatch};
+    const body = JSON.stringify(data)
+    seen.push({stage, chars:body.length, output:request.parameters.max_tokens, text})
+    yield {type:'done',content:body,finish_reason:'stop'}
+  }}
+}
 let sequence = 0
 function msg(id: string, role: 'user' | 'assistant' | 'system', content: string, hidden = false) {
   return { id, role, content, name: role === 'user' ? 'Kris Lyons' : 'Narrator', swipe_id: 0, hidden }
@@ -31,7 +61,8 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   ;(globalThis as Bag).spindle = {
     host:{capabilities:{'chat-lean-messages-v1':1}}, permissions:{has:()=>true,onChanged:()=>()=>{}},
     userStorage:{getJson:async(key:string,{fallback}:Bag)=>structuredClone(files.has(key)?files.get(key):fallback),setJson:async(key:string,v:unknown)=>{result.duringSave?.(key);files.set(key,structuredClone(v));writes.push(key)},delete:async(key:string)=>{files.delete(key)}},
-    connections:{list:async()=>[{id:'selected',name:'Chosen connection',model:'fixture-model',provider:'fixture'}]},
+    connections:{list:async()=>[{id:'selected',name:'Chosen connection',model:'fixture-model',provider:'fixture',
+      api_url:'https://fixture.example.invalid/v1',updated_at:1,reasoning_bindings:{settings:{apiReasoning:false,reasoningEffort:'auto'}}}]},
     chats:{get:async()=>({id:chat,character_id:'char'}),getActive:async()=>({id:chat})},
     chat:{getMessages:async(_id:string,opt?:Bag)=>structuredClone(opt?.tail ? rows.slice(-opt.tail) : rows)},
     characters:{get:async()=>{bgReads.push('card');return {name:'CardOnlyMarker',description:'Character card context'}}},
@@ -57,6 +88,305 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
 }
 
+test('large Rebuild assembles over 75,000 generated characters from bounded steps', async()=>{
+  const h = await harness(longRows(), {})
+  const f = stagedFixture()
+  ;(globalThis as Bag).spindle.generate.rawStream = f.stream
+  const result = await h.run('rebuild')
+  expect(result.status).toBe('ready')
+  expect(f.seen.every(step => step.stage !== 'monolith' && step.output <= 8192)).toBe(true)
+  expect(f.seen.reduce((sum, step) => sum + step.chars, 0)).toBeGreaterThan(75_000)
+  expect(f.seen.filter(step => step.stage.startsWith('evidence:')).map(step => step.text).join()).toContain('Current reply: North Dock.')
+  expect(f.seen.find(step => step.stage === 'map:region')?.text).toContain('Middle facts: Reed Bank.')
+  const batches = f.seen.filter(step => step.stage.startsWith('state:entity_state:'))
+  expect(batches).toHaveLength(2)
+  expect(batches[0].text).toContain('Opening facts: Ferry Guild.')
+  expect(h.writes.filter(key => key === jsonKey)).toEqual([jsonKey])
+  expect(h.files.has(draftKey)).toBe(false)
+  const restarted = await harness(longRows(), Object.fromEntries(h.files))
+  const loaded = await restarted.init()
+  expect(loaded.internalState.sections.entity_state).toContain('Profile 35.')
+  expect(loaded.internalState.sections.thoughts).toContain('Thought 35.')
+  expect(loaded.internalState.sections.entityMem).toContain('Memory 35.')
+  expect(loaded.state.maps.region.tiles[0].id).toBe('bank')
+  expect(loaded.state.chartedZones[0].id).toBe('north-dock')
+})
+
+test.each(['length','stop'])('incomplete initial JSON (%s) falls back to bounded Rebuild and retries only the rejected step', async(finish)=>{
+  const h = await harness([...old], {})
+  const fixture = stagedFixture()
+  let truncated = 0, badRegion = 0
+  ;(globalThis as Bag).spindle.generate.rawStream = async function* (request: Bag) {
+    const system = request.messages[0].content as string
+    if (!system.startsWith('LumiAtlas Rebuild step:')) {
+      truncated++
+      yield {type:'done',content:'{"statePatch": {',finish_reason:finish}
+    } else if (system.includes('step: map:region') && badRegion++ === 0) {
+      yield {type:'done',content:'{"statePatch":{},"mapPatch":{"world":{}}}',finish_reason:'stop'}
+    } else yield* fixture.stream(request)
+  }
+  expect((await h.run('rebuild')).status).toBe('ready')
+  expect(truncated).toBe(1)
+  expect(badRegion).toBe(2)
+  expect(fixture.seen.filter(step => step.stage === 'state:world-inventory')).toHaveLength(1)
+  expect(fixture.seen.find(step => step.stage === 'map:region')?.text).toContain('Unexpected mapPatch.world')
+  expect(h.writes.filter(key => key === jsonKey)).toEqual([jsonKey])
+})
+
+test('a failed map step cannot succeed by returning an empty retry', async()=>{
+  const h = await harness(longRows())
+  const fixture = stagedFixture()
+  let attempts = 0
+  ;(globalThis as Bag).spindle.generate.rawStream = async function* (request: Bag) {
+    if (!request.messages[0].content.includes('step: map:region')) { yield* fixture.stream(request); return }
+    const mapPatch = attempts++ === 0 ? {region:{id:'river',name:'River',tiles:[{id:'bank',name:'Bank'}],roads:[{from:'bank',to:'missing'}]}} : {}
+    yield {type:'done',content:JSON.stringify({statePatch:{},mapPatch}),finish_reason:'stop'}
+  }
+  expect((await h.run('rebuild')).message).toContain('mapPatch.region')
+  expect(attempts).toBe(2)
+  expect(h.writes).not.toContain(jsonKey)
+  expect(h.files.has(draftKey)).toBe(true)
+})
+
+test('a failed Rebuild publish move leaves the existing Atlas file intact', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{world:{fields:{time:'Dusk'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const saved = structuredClone(h.files.get(jsonKey))
+  const storage = (globalThis as Bag).spindle.userStorage
+  let moves = 0
+  storage.move = async (from:string, to:string, user:string) => {
+    if (to !== jsonKey) { h.files.set(to,h.files.get(from)); h.files.delete(from); return }
+    expect(from).toBe(`${jsonKey}.pending`)
+    expect(to).toBe(jsonKey)
+    expect(user).toBe(uid)
+    expect(h.files.get(from)).not.toEqual(saved)
+    moves++
+    throw new Error('Simulated rename failure')
+  }
+  h.result.next = {statePatch:{world:{fields:{time:'Morning'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('error')
+  expect(moves).toBe(1)
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  expect(h.files.has(`${jsonKey}.pending`)).toBe(false)
+})
+
+test('Rebuild rolls back if the selected reply changes during the final write', async()=>{
+  const rows = [...old]
+  const h = await harness(rows,{})
+  h.result.next = {statePatch:{world:{fields:{time:'Dusk'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const saved = structuredClone(h.files.get(jsonKey))
+  h.result.next = {statePatch:{world:{fields:{time:'Morning'}}},mapPatch:{}}
+  h.result.duringSave = path => {
+    if (path !== jsonKey) return
+    h.result.duringSave = undefined
+    rows[1] = {...rows[1],swipe_id:1,content:'A different ending.'}
+  }
+  const start = h.notices.length
+  await h.send({type:'analyze',chatId:chat,mode:'rebuild'})
+  await h.until(() => h.notices.slice(start).some(n => ['idle','error','ready','stale'].includes(n.status)))
+  expect(h.notices.slice(start).some(n => n.status === 'ready')).toBe(false)
+  expect(h.files.get(jsonKey)).toEqual(saved)
+})
+
+test('Rebuild restores the last save if a swipe arrives while closing its commit journal', async()=>{
+  const rows = [...old]
+  const h = await harness(rows,{})
+  h.result.next = {statePatch:{world:{fields:{time:'Dusk'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  await h.send({type:'set_chat_config',chatId:chat,autoUpdate:false})
+  const saved = structuredClone(h.files.get(jsonKey))
+  const original = rows[1]
+  rows[1] = {...original,swipe_id:1,content:'A different ending.'}
+  h.result.next = {statePatch:{world:{fields:{time:'Morning'}}},mapPatch:{}}
+  const storage = (globalThis as Bag).spindle.userStorage
+  const del = storage.delete
+  storage.delete = async (path:string) => {
+    if (path === commitKey && rows[1].swipe_id === 1) {
+      rows[1] = original
+      h.event('MESSAGE_SWIPED',{action:'navigated',message:original})
+    }
+    await del(path)
+  }
+  const start = h.notices.length
+  await h.send({type:'analyze',chatId:chat,mode:'rebuild'})
+  await h.until(() => h.notices.slice(start).some(n => ['idle','error','ready','stale'].includes(n.status)))
+  expect(h.notices.slice(start).some(n => n.message?.startsWith('Atlas built'))).toBe(false)
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  const restarted = await harness(rows,Object.fromEntries(h.files))
+  expect((await restarted.init()).state.stale).toBe(false)
+})
+
+test('a failed rollback is recovered on reload before the candidate can be read', async()=>{
+  const rows = [...old]
+  const h = await harness(rows,{})
+  h.result.next = {statePatch:{world:{fields:{time:'Dusk'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const saved = structuredClone(h.files.get(jsonKey))
+  const storage = (globalThis as Bag).spindle.userStorage
+  let attemptedRollback = false
+  storage.move = async (from:string,to:string) => {
+    if (to === jsonKey && rows[1].swipe_id === 1) { attemptedRollback = true; throw new Error('Fixture rollback failure') }
+    h.files.set(to,h.files.get(from)); h.files.delete(from)
+    if (to === jsonKey) rows[1] = {...rows[1],swipe_id:1,content:'A different ending.'}
+  }
+  h.result.next = {statePatch:{world:{fields:{time:'Morning'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('error')
+  expect(attemptedRollback).toBe(true)
+  expect(h.files.get(jsonKey)).not.toEqual(saved)
+  expect(h.files.get(commitKey)?.before).toEqual(saved)
+  const interrupted = Object.fromEntries(h.files)
+  const restarted = await harness(rows,interrupted)
+  const loaded = await restarted.init()
+  expect(loaded.internalState.sections.world).toContain('<time>Dusk</time>')
+  expect(restarted.files.get(jsonKey)).toEqual(saved)
+  expect(restarted.files.has(commitKey)).toBe(false)
+
+  // A pending marker does not authorize overwriting a different disk record.
+  const unrelated = {...saved, state:{...saved.state, updatedAt:'2026-01-01T00:00:00.000Z'}}
+  const changed = await harness(rows,{...interrupted,[jsonKey]:unrelated})
+  await changed.init()
+  expect(changed.notices.at(-1)?.message).toContain('changed outside the pending commit')
+  expect(changed.files.get(jsonKey)).toEqual(unrelated)
+  expect(changed.files.has(commitKey)).toBe(true)
+})
+
+test('a compact repair that exceeds the output limit does not discard its validated siblings', async()=>{
+  const h = await harness([...old])
+  h.result.next = {statePatch:{world:{fields:{time:'Dusk'}},story_notes:{wrong:'repair this'}},mapPatch:{}}
+  const host = (globalThis as Bag).spindle
+  const compact = host.generate.rawStream
+  const staged = stagedFixture()
+  host.generate.rawStream = async function* (request: Bag) {
+    if (request.messages[0].content.startsWith('LumiAtlas Rebuild step:')) yield* staged.stream(request)
+    else if (request.messages[1].content.includes('CORRECTION:')) yield {type:'done',content:'{',finish_reason:'length'}
+    else yield* compact(request)
+  }
+  expect((await h.run('rebuild')).status).toBe('error')
+  expect(staged.seen).toHaveLength(0)
+  expect(h.files.has(jsonKey)).toBe(false)
+  expect(h.files.get(legacyKey)).toEqual(legacy())
+})
+
+test('large Rebuild resumes only unfinished stages after restart without touching the checkpoint', async()=>{
+  const rows = longRows()
+  const initial = await harness(rows)
+  const first = stagedFixture('map:region')
+  ;(globalThis as Bag).spindle.generate.rawStream = first.stream
+  const error = await initial.run('rebuild')
+  expect(error.status).toBe('error')
+  expect(error.message).toContain('map:region')
+  expect(initial.writes).not.toContain(jsonKey)
+  expect(initial.files.has(draftKey)).toBe(true)
+  const restarted = await harness(rows, Object.fromEntries(initial.files))
+  const second = stagedFixture()
+  ;(globalThis as Bag).spindle.generate.rawStream = second.stream
+  expect((await restarted.run('rebuild')).status).toBe('ready')
+  expect(second.seen[0].stage).toBe('map:region')
+  expect(second.seen.some(step => step.stage.startsWith('evidence:'))).toBe(false)
+  expect((await restarted.init()).internalState.sections.entityMem).toContain('Memory 35.')
+  expect(restarted.files.has(draftKey)).toBe(false)
+})
+
+test.each(['endpoint', 'reasoning', 'provider settings'])('large Rebuild does not reuse a draft when the same profile changes %s', async(change)=>{
+  const rows = longRows()
+  const connection = {id:'selected',name:'Chosen connection',model:'fixture-model',provider:'fixture',
+    api_url:'https://first.example.invalid/v1',updated_at:1,reasoning_bindings:{settings:{apiReasoning:true,reasoningEffort:'low'}},metadata:{thinkingBudget:128}}
+  const initial = await harness(rows)
+  const firstHost = (globalThis as Bag).spindle
+  firstHost.connections.list = async () => [connection]
+  firstHost.generate.rawStream = stagedFixture('map:region').stream
+  expect((await initial.run('rebuild')).status).toBe('error')
+  expect(initial.files.has(draftKey)).toBe(true)
+  const resumed = await harness(rows,Object.fromEntries(initial.files))
+  const next = (globalThis as Bag).spindle
+  next.connections.list = async () => [{...connection,
+    ...(change === 'endpoint' ? {api_url:'https://first.example.invalid/other-route'}
+      : change === 'reasoning' ? {reasoning_bindings:{settings:{apiReasoning:true,reasoningEffort:'high'}}} : {metadata:{thinkingBudget:512}})}]
+  const fixture = stagedFixture()
+  next.generate.rawStream = fixture.stream
+  expect((await resumed.run('rebuild')).status).toBe('ready')
+  expect(fixture.seen[0].stage).toBe('evidence:1')
+  expect((await resumed.init()).connections).toEqual([{id:'selected',name:'Chosen connection',model:'fixture-model',provider:'fixture'}])
+})
+
+test.each(['inherit','off'])('unbound Rebuild reasoning: %s determines whether a draft can resume', async(mode)=>{
+  const rows = longRows()
+  const initial = await harness(rows)
+  const host = (globalThis as Bag).spindle
+  const list = async () => [{id:'selected',name:'Chosen connection',model:'fixture-model',provider:'fixture',
+    api_url:'https://fixture.example.invalid/v1',updated_at:1,reasoning_bindings:null}]
+  host.connections.list = list
+  await initial.send({type:'set_reasoning_mode',reasoningMode:mode})
+  host.generate.rawStream = stagedFixture('map:region').stream
+  expect((await initial.run('rebuild')).status).toBe('error')
+  expect(initial.files.has(draftKey)).toBe(mode === 'off')
+  const restarted = await harness(rows,Object.fromEntries(initial.files))
+  const next = (globalThis as Bag).spindle
+  next.connections.list = list
+  await restarted.send({type:'set_reasoning_mode',reasoningMode:mode})
+  const fixture = stagedFixture()
+  next.generate.rawStream = fixture.stream
+  expect((await restarted.run('rebuild')).status).toBe('ready')
+  expect(fixture.seen[0].stage).toBe(mode === 'off' ? 'map:region' : 'evidence:1')
+})
+
+test('Rebuild reads the current connection after fetching story background', async()=>{
+  const rows = longRows()
+  const initial = await harness(rows)
+  const original = (globalThis as Bag).spindle
+  original.generate.rawStream = stagedFixture('map:region').stream
+  expect((await initial.run('rebuild')).status).toBe('error')
+  expect(initial.files.has(draftKey)).toBe(true)
+  const h = await harness(rows,Object.fromEntries(initial.files))
+  const host = (globalThis as Bag).spindle
+  const list = host.connections.list
+  let changed = false
+  host.connections.list = async () => (await list()).map((profile:Bag) => changed
+    ? {...profile,api_url:'https://fixture.example.invalid/changed',updated_at:2} : profile)
+  const character = host.characters.get
+  host.characters.get = async () => { changed = true; return character() }
+  const fixture = stagedFixture()
+  host.generate.rawStream = fixture.stream
+  expect((await h.run('rebuild')).status).toBe('ready')
+  expect(fixture.seen[0].stage).toBe('evidence:1')
+})
+
+test('Rebuild discards an in-flight stage if the host changes the connection during generation', async()=>{
+  const h = await harness(longRows())
+  const host = (globalThis as Bag).spindle
+  const list = host.connections.list
+  let changed = false
+  host.connections.list = async () => (await list()).map((profile:Bag) => changed
+    ? {...profile,api_url:'https://fixture.example.invalid/changed',updated_at:2} : profile)
+  const fixture = stagedFixture()
+  host.generate.rawStream = async function* (request: Bag) {
+    if (request.messages[0].content.includes('step: map:region')) changed = true
+    yield* fixture.stream(request)
+  }
+  const status = await h.run('rebuild')
+  expect(status.status).toBe('error')
+  expect(status.message).toContain('connection changed during reconstruction')
+  expect(h.files.get(draftKey).steps.some((step:Bag) => step.id === 'map:region')).toBe(false)
+  expect(h.files.has(jsonKey)).toBe(false)
+  expect(h.files.get(legacyKey)).toEqual(legacy())
+})
+
+test('large Rebuild does not resume a draft from a different selected reply', async()=>{
+  const rows = longRows()
+  const initial = await harness(rows)
+  ;(globalThis as Bag).spindle.generate.rawStream = stagedFixture('map:region').stream
+  expect((await initial.run('rebuild')).status).toBe('error')
+  rows[71] = {...rows[71], swipe_id:1, content:'A different ending.'}
+  const restarted = await harness(rows, Object.fromEntries(initial.files))
+  const second = stagedFixture()
+  ;(globalThis as Bag).spindle.generate.rawStream = second.stream
+  expect((await restarted.run('rebuild')).status).toBe('ready')
+  expect(second.seen[0].stage).toBe('evidence:1')
+  expect(restarted.files.get(jsonKey).sourceRevision.swipe_id).toBe(1)
+})
+
 test('Rebuild saves ahead-of-play maps, reload restores them, and both Analyze and RP receive geography', async()=>{
   const rows = [...old]
   const h = await harness(rows,{})
@@ -77,6 +407,115 @@ test('Rebuild saves ahead-of-play maps, reload restores them, and both Analyze a
   expect(restored.requests).toHaveLength(1)
   expect(restored.bgReads).toEqual([])
   expect(JSON.parse(restored.requests[0].messages[1].content).atlas.chartedZones[0].id).toBe('apartment_building')
+})
+
+test('Rebuild and Analyze accept location records with explicit types and text lists', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{locations:[
+    {id:'dock',type:'rendered',name:'North Dock',features:['Crane','Ramp'],exits:['River Walk']},
+    {id:'inn',type:'loc_load',fields:{name:'The Inn',map_id:'town'}},
+  ]},mapPatch:{}}
+  const seeded = await h.run('rebuild')
+  expect(seeded.status).toBe('ready')
+  expect(h.requests).toHaveLength(1)
+  expect(seeded.internalState.sections.locations).toContain('<features>Crane; Ramp</features>')
+  expect(seeded.internalState.sections.locations).toContain('<loc_load><id>inn</id><name>The Inn</name>')
+  h.rows.push(msg('u2','user','I look.'),msg('a2','assistant','The ramp is closed.'))
+  h.result.next = {statePatch:{locations:{loc_rend:[{id:'dock',features:['Crane','Closed ramp']}]}},mapPatch:{}}
+  const updated = await h.run()
+  expect(updated.status).toBe('ready')
+  expect(updated.internalState.sections.locations).toContain('<id>dock</id><name>North Dock</name><features>Crane; Closed ramp</features><exits>River Walk</exits>')
+  expect(updated.internalState.sections.locations).toContain('<id>inn</id>')
+})
+
+test('Rebuild repairs a rejected model response once on the same connection', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{locations:[{id:'dock',type:'unsupported',name:'North Dock'}]},mapPatch:{}}
+  h.result.during = () => {
+    if (h.requests.length === 2) h.result.next = {statePatch:{locations:{loc_rend:{dock:{name:'North Dock'}}}},mapPatch:{}}
+  }
+  const status = await h.run('rebuild')
+  expect(status.status).toBe('ready')
+  expect(h.requests).toHaveLength(2)
+  expect(h.requests[1].connection_id).toBe(h.requests[0].connection_id)
+  expect(h.requests[1].messages[1].content).toContain('locations[0].type')
+  expect(status.internalState.sections.locations).toContain('<name>North Dock</name>')
+  expect(h.writes.filter(key => !key.includes('/rebuild-commits/'))).toEqual([jsonKey])
+})
+
+test('an empty first Rebuild proposal cannot overwrite a populated checkpoint', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{locations:{loc_rend:{dock:{name:'North Dock'}}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const saved = structuredClone(h.files.get(jsonKey))
+  h.result.next = {statePatch:{locations:[]},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('error')
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  expect(h.writes.filter(key => !key.includes('/rebuild-commits/'))).toEqual([jsonKey])
+})
+
+test('a Rebuild retry cannot erase valid world state or legacy XML locations', async()=>{
+  const h = await harness([...old], {})
+  const locations = '<state:locations><loc_rend><id>dock</id><name>North Dock</name></loc_rend></state:locations>'
+  h.result.next = {statePatch:{world:{fields:{time:'Dusk'}},locations,story_notes:{wrong:'fix me'}},mapPatch:{}}
+  h.result.during = () => {
+    if (h.requests.length === 2) h.result.next = {statePatch:{world:{fields:{}},locations:{},story_notes:{fields:{threads:'Find the ferry'}}},mapPatch:{}}
+  }
+  const status = await h.run('rebuild')
+  expect(status.status).toBe('ready')
+  expect(h.requests).toHaveLength(2)
+  const restored = await harness([...old], Object.fromEntries(h.files))
+  const state = (await restored.init()).internalState
+  expect(state.sections.world).toContain('<time>Dusk</time>')
+  expect(state.sections.locations).toBe(locations)
+  expect(state.sections.story_notes).toContain('Find the ferry')
+})
+
+test('Rebuild keeps a validated map when the location-only repair omits it', async()=>{
+  const h = await harness([...old], {})
+  const maps = {local:{id:'dock',name:'North Dock',tiles:[{id:'ramp',name:'Ramp'}]}}
+  const repaired = {locations:{loc_rend:{dock:{name:'North Dock'}}}}
+  h.result.next = {statePatch:repaired,mapPatch:maps}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  h.result.next = {statePatch:{locations:[{id:'dock',type:'unsupported'}]},mapPatch:maps}
+  h.result.during = () => {
+    if (h.requests.length === 3) h.result.next = {statePatch:repaired,mapPatch:{local:{}}}
+  }
+  const saved = await h.run('rebuild')
+  expect(saved.status).toBe('ready')
+  expect(saved.state.maps.local.tiles.map((t:Bag) => t.id)).toEqual(['ramp'])
+  expect(h.requests[2].messages[1].content).toContain('return a patch for statePatch.locations only')
+  expect(h.writes.filter(key => !key.includes('/rebuild-commits/'))).toEqual([jsonKey,jsonKey])
+})
+
+test('Rebuild rejects a retry that keeps other state but silently empties locations', async()=>{
+  const h = await harness([...old], {})
+  const world = {fields:{time:'Dusk'}}
+  h.result.next = {statePatch:{world,locations:[{id:'dock',type:'unsupported',name:'North Dock'}]},mapPatch:{}}
+  h.result.during = () => {
+    if (h.requests.length === 2) h.result.next = {statePatch:{world,locations:{}},mapPatch:{}}
+  }
+  const failed = await h.run('rebuild')
+  expect(failed.status).toBe('error')
+  expect(failed.message).toContain('statePatch.locations')
+  expect(h.writes).toEqual([])
+})
+
+test('Rebuild does not replace a checkpoint with an empty retry that repeats the same keys', async()=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{locations:{loc_rend:{dock:{name:'North Dock'}}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const saved = structuredClone(h.files.get(jsonKey))
+  h.result.next = {statePatch:{locations:[{id:'dock',type:'unsupported'}]},mapPatch:{}}
+  h.result.during = () => {
+    if (h.requests.length === 3) h.result.next = {statePatch:{locations:{}},mapPatch:{}}
+  }
+  const failed = await h.run('rebuild')
+  expect(failed.status).toBe('error')
+  expect(failed.message).toMatch(/emptied statePatch\.locations|empty reconstruction/)
+  expect(h.requests).toHaveLength(3)
+  expect(h.files.get(jsonKey)).toEqual(saved)
+  expect(h.writes.filter(key => !key.includes('/rebuild-commits/'))).toEqual([jsonKey])
 })
 
 test('Rebuild commits the compatible zone but leaves the checkpoint intact if a later plan is invalid', async()=>{
@@ -283,7 +722,7 @@ test('manual Analyze recovers when deleting the active swipe leaves its replacem
   expect(restarted.requests).toHaveLength(2)
 })
 
-test('manual recovery can retry a rejected alternate without paying for the earlier story again', async()=>{
+test.each([false,true])('manual swipe recovery only reuses an unchanged connection (changed: %s)', async(changed)=>{
   const rows = [...old,msg('u2','user','I look.'),msg('a2','assistant','You find the original item.')]
   const h = await harness(rows,{})
   expect((await h.run('rebuild')).status).toBe('ready')
@@ -300,8 +739,13 @@ test('manual recovery can retry a rejected alternate without paying for the earl
   expect(h.files.get(jsonKey)).toEqual(saved)
   h.result.during = undefined
   h.result.next = quiet
+  if (changed) {
+    const connections = (globalThis as Bag).spindle.connections
+    const [profile] = await connections.list()
+    connections.list = async () => [{...profile,api_url:'https://changed.example.invalid/v1'}]
+  }
   expect((await h.run()).status).toBe('ready')
-  expect(h.requests).toHaveLength(4)
+  expect(h.requests).toHaveLength(changed ? 5 : 4)
   expect(h.files.get(jsonKey).sourceRevision.swipe_id).toBe(1)
   expect(h.files.get(jsonKey).previousTurn.state.analyzedMessageId).toBe('a1')
 })
@@ -379,7 +823,7 @@ test('a newer swipe supersedes an in-flight alternate without marking history st
   }
   h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
   await h.until(()=>h.files.get(jsonKey).sourceRevision.swipe_id===2)
-  expect(h.writes).toEqual([jsonKey,jsonKey])
+  expect(h.writes.filter(key => !key.includes('/rebuild-commits/'))).toEqual([jsonKey,jsonKey])
   expect(h.notices.some(x=>x.status==='stale')).toBe(false)
   expect((await h.init()).internalState.sections.world).toContain('<ct>29</ct>')
 })
@@ -503,7 +947,7 @@ test('direct edits use the sidecar without advancing or writing the RP turn', as
   expect(h.requests).toHaveLength(1)
   h.result.next = {statePatch:{world:{ct:'100'}},mapPatch:{}}
   expect((await h.run('edit','Change the turn number.')).status).toBe('error')
-  expect(h.writes).toEqual([jsonKey])
+  expect(h.writes.filter(key => !key.includes('/rebuild-commits/'))).toEqual([jsonKey])
   h.rows.push(msg('u2','user','I wait.'),msg('a2','assistant','I wait beside the door.'))
   expect((await h.run('edit','Correct the clock.')).status).toBe('error')
   expect(h.requests).toHaveLength(2)
@@ -607,14 +1051,20 @@ test('Rebuild profile receives full attached books; settled updates use their ow
     pages.push(offset)
     return {data:[{id:`chapter-${offset}`,content:offset === 20 ? 'Chapter '.repeat(6500)+'EndOfLongChapter' : `Earlier chapter ${offset}`}],total:21}
   }
+  const regular = host.generate.rawStream
+  const staged = stagedFixture()
+  const rebuildRequests: Bag[] = []
+  host.generate.rawStream = (request: Bag) => { rebuildRequests.push(request); return staged.stream(request) }
   expect((await h.run('rebuild')).status).toBe('ready')
-  expect(h.requests[0].connection_id).toBe('long')
-  expect(h.requests[0].messages[1].content).toContain('EndOfLongChapter')
+  expect(rebuildRequests.length).toBeGreaterThan(1)
+  expect(rebuildRequests.every(r => r.connection_id === 'long' && r.reasoning.source === 'off')).toBe(true)
+  expect(staged.seen.some(s => s.stage.startsWith('evidence:') && s.text.includes('EndOfLongChapter'))).toBe(true)
   expect(pages).toEqual(Array.from({length:21}, (_, i) => i))
+  host.generate.rawStream = regular
   h.rows.push(msg('u2','user','I wait.'),msg('a2','assistant','Nothing changes.'))
   expect((await h.run()).status).toBe('ready')
-  expect(h.requests[1].connection_id).toBe('selected')
-  expect(h.requests[1].messages[1].content).not.toContain('EndOfLongChapter')
+  expect(h.requests[0].connection_id).toBe('selected')
+  expect(h.requests[0].messages[1].content).not.toContain('EndOfLongChapter')
   expect(pages).toHaveLength(21)
   const checkpoint = structuredClone(h.files.get(jsonKey))
   host.generate.rawStream = async function* () { throw new Error('context_length_exceeded') }
@@ -622,7 +1072,7 @@ test('Rebuild profile receives full attached books; settled updates use their ow
   expect(h.files.get(jsonKey)).toEqual(checkpoint)
   host.connections.list = async () => [{id:'selected',name:'Fast',model:'fast-model',provider:'fixture'}]
   expect((await h.run('rebuild')).message).toContain('Rebuild connection is unavailable')
-  expect(h.requests).toHaveLength(2)
+  expect(h.requests).toHaveLength(1)
 })
 
 test('empty attached books are distinguished from unavailable ones', async()=>{
@@ -838,9 +1288,8 @@ test('explicit Rebuild backs up a rejected checkpoint before replacing it', asyn
   expect(h.files.get(jsonKey)).toEqual(broken)
   h.result.next = quiet
   expect((await h.run('rebuild')).status).toBe('ready')
-  expect(h.writes).toHaveLength(2)
-  expect(h.files.get(h.writes[0])).toEqual(broken)
-  expect(h.writes[0]).toContain('/recovery/')
-  expect(h.writes[1]).toBe(jsonKey)
+  const backup = h.writes.find(path => path.includes('/recovery/'))!
+  expect(h.files.get(backup)).toEqual(broken)
+  expect(h.writes.filter(path => path === jsonKey)).toEqual([jsonKey])
   expect(h.files.get(legacyKey)).toEqual(legacy())
 })

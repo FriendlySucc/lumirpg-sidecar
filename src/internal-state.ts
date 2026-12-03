@@ -590,7 +590,7 @@ function sectionRoot(section: string, name: string): XmlNode {
   return root
 }
 
-function isEmptySection(section: string, name: string): boolean {
+export function isEmptySection(section: string, name: string): boolean {
   const root = sectionRoot(section, name)
   if (root.children.length > 0) return false
   if (root.selfClosing) return true
