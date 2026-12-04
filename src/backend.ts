@@ -3,8 +3,8 @@ import {
   cleanText,
   emptyAtlasState,
 } from './geometry.js'
-import { branchLedger, migrateLastInternalState, applyStateDelta, isEmptySection, type InternalState } from './internal-state.js'
-import { applyAnalyzeState, validateInventorySection } from './analyze-state.js'
+import { branchLedger, migrateLastInternalState, applyStateDelta, isEmptySection, sectionRoot, nodeText, type InternalState } from './internal-state.js'
+import { applyAnalyzeFields, applyAnalyzeState, onscreenThoughts, validateInventorySection } from './analyze-state.js'
 import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
 import { sameMapZone } from './map-identity.js'
@@ -216,6 +216,19 @@ class RejectedCheckpoint extends Error {
   }
 }
 
+function playerPinName(state: AtlasState): string | undefined {
+  for (const layer of Object.values(state.maps)) {
+    for (const tile of layer.tiles) {
+      const player = tile?.pins?.find(pin => pin?.isPlayer && pin.name)
+      if (player) return player.name
+    }
+  }
+}
+
+function latestPlayerName(source: readonly StoryRevision[]): string | undefined {
+  return [...source].reverse().find(row => row.role === 'user' && row.name?.trim())?.name?.trim()
+}
+
 async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
   if (rt.commitInFlight) {
     // Readers may continue using the last committed in-memory record. They
@@ -258,7 +271,7 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
           world: Array.isArray(raw.archives?.world) ? raw.archives.world : [],
         },
         internalState: raw.internalState === undefined ? undefined
-          : raw.schema === 2 ? decodeStoredState(raw.internalState) : applyStateDelta(raw.internalState, {}),
+          : onscreenThoughts(raw.schema === 2 ? decodeStoredState(raw.internalState) : applyStateDelta(raw.internalState, {}), playerPinName(s)),
         sourceRevision: raw.sourceRevision,
         processedGenerationId: raw.processedGenerationId,
       }
@@ -268,7 +281,7 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
           previous.state.analyzedMessageId !== previous.targetId && /^[a-f0-9]{64}$/.test(previous.inputHash) &&
           (['local','region','world'] as const).every(scale => validCheckpointLayer(previous.state.maps?.[scale], scale) &&
             Array.isArray(previous.archives?.[scale]) && previous.archives[scale].every(layer => validCheckpointLayer(layer, scale))) && validChartedZones(previous.state)) {
-        try { record.previousTurn = {...previous, internalState: decodeStoredState(previous.internalState)} }
+        try { record.previousTurn = {...previous, internalState: onscreenThoughts(decodeStoredState(previous.internalState), playerPinName(previous.state))} }
         catch { spindle.log.warn('LumiAtlas: invalid swipe checkpoint; the current save is unaffected.') }
       }
       rt.record = record
@@ -546,6 +559,32 @@ function promptMessages(sources: readonly StoryRevision[], clean = true): Prompt
   })
 }
 
+function recordedTurn(state?: InternalState): string | undefined {
+  const xml = state?.sections.world
+  if (!xml) return undefined
+  const fields = sectionRoot(xml,'world').children.filter(child => child.name === 'ct')
+  if (fields.length !== 1 || fields[0].children.length) return undefined
+  return nodeText(xml, fields[0]).trim() || undefined
+}
+
+/** Count the selected branch, using an explicit legacy counter as an offset. */
+function branchTurn(source: readonly StoryRevision[], record?: ChatRecord): string {
+  let later = 0
+  for (let i = source.length - 1; i >= 0; i--) {
+    const row = source[i]
+    if (row.role !== 'assistant') continue
+    let anchor = record?.sourceRevision && sameSourceRevision(record.sourceRevision,row) && !record.state.stale
+      ? recordedTurn(record.internalState) : undefined
+    if (anchor === undefined && row.content.includes('<internal_states')) {
+      try { anchor = recordedTurn(migrateLastInternalState([row])) } catch { /* Malformed legacy markup is not an anchor. */ }
+    }
+    if (anchor && /^\d+$/.test(anchor) && Number.isSafeInteger(Number(anchor) + later)) return String(Number(anchor) + later)
+    if (anchor && !later) return anchor
+    if (prepareMessageText(row.content)) later++
+  }
+  return String(later)
+}
+
 function turnInputHash(sources: StoryRevision[]): string {
   return createHash('sha256').update(JSON.stringify(sources.slice(Math.max(0, turnStart(sources) - 1), -1))).digest('hex')
 }
@@ -783,7 +822,11 @@ function extractResponseContent(result: unknown): string {
 }
 
 function hasAtlasContent(state: InternalState | undefined, map: AtlasState): boolean {
-  return Object.entries(state?.sections ?? {}).some(([name, xml]) => !isEmptySection(xml, name)) ||
+  return Object.entries(state?.sections ?? {}).some(([name, xml]) => {
+    if (isEmptySection(xml,name)) return false
+    const children = sectionRoot(xml,name).children
+    return name !== 'world' || children.length !== 1 || children[0].name !== 'ct'
+  }) ||
     Object.values(map.maps).some(layer => layer.tiles.length > 0) || Boolean(map.chartedZones?.length)
 }
 
@@ -795,11 +838,11 @@ function applyRebuildProposal({state:seedState,map:baseMap}: Reconstruction,
   if (locations !== undefined) {
     const legacy = typeof locations === 'string' || (locations && typeof locations === 'object' &&
       ['ops', 'operations'].some(key => Object.hasOwn(locations, key)))
-    nextInternalState = legacy ? applyStateDelta(nextInternalState, {locations}) : applyAnalyzeState(nextInternalState, {locations})
+    nextInternalState = legacy ? applyStateDelta(nextInternalState, {locations}) : applyAnalyzeFields(nextInternalState, {locations})
   }
   if (inv !== undefined) {
     if (inv && typeof inv === 'object' && !Array.isArray(inv) && !Object.keys(inv).some(key => ['fields', 'ops', 'operations'].includes(key))) {
-      nextInternalState = applyAnalyzeState(nextInternalState, {inv})
+      nextInternalState = applyAnalyzeFields(nextInternalState, {inv})
     } else {
       const before = nextInternalState.sections.inv
       nextInternalState = applyStateDelta(nextInternalState, {inv})
@@ -811,7 +854,7 @@ function applyRebuildProposal({state:seedState,map:baseMap}: Reconstruction,
 }
 
 async function finishCompactRebuild(raw: string, seed: Reconstruction,
-  repair: (scope: string, reason: string) => Promise<string>): Promise<Reconstruction & {chars: number}> {
+  repair: (scope: string, reason: string) => Promise<string>, player?: string | null): Promise<Reconstruction & {chars: number}> {
   const proposal = extractUnifiedDelta(raw)
   let draft = seed
   let chars = raw.length
@@ -844,7 +887,7 @@ async function finishCompactRebuild(raw: string, seed: Reconstruction,
     }
   }
   if (draft.map.chartedZones?.some(zone => zone.id === draft.map.maps.local.id)) throw new Error('Active map duplicates an inactive local plan. Previous Atlas kept.')
-  return {...draft,chars}
+  return {...draft,state:onscreenThoughts(draft.state, player),chars}
 }
 
 function rebuildDraftPath(chatId: string, prefix: boolean): string {
@@ -936,7 +979,10 @@ async function runAnalysis(
     }
     const editing = editInstruction !== undefined
     if (editing && heavy) throw new Error('Analyze or Rebuild this chat before requesting an Atlas edit.')
-    let fullRead = heavy
+    // Only legacy checkpoints missing a counter need a full branch read for
+    // their next Analyze. The model still receives just the new exchange.
+    const repairCounter = !editing && !heavy && recordedTurn(record.internalState) === undefined
+    let fullRead = heavy || repairCounter
     let history = await readRecentMessages(rt.chatId, fullRead, expected?.messageId)
     if (!heavy && history.tailMayBePartial && turnStart(history.sources) === 0) {
       fullRead = true // e.g. many hidden messages or several consecutive user actions
@@ -1002,8 +1048,12 @@ async function runAnalysis(
     const background = heavy ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined, chatMeta.metadata?.chat_world_book_ids,
       () => myEpoch !== rt.epoch || (!expected && Boolean(rt.generation))) : null
     if (myEpoch !== rt.epoch || (!expected && rt.generation)) return
+    const name = background?.personaName || latestPlayerName(sources) || playerPinName(baseMap)
+    seedState = onscreenThoughts(seedState, name)
+    if (repairCounter && !recoverySource && recordedTurn(seedState) === undefined) {
+      seedState = applyAnalyzeState(seedState,{world:{ct:branchTurn(sources.slice(0,start),record)}})
+    }
     let update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy || recoverySource ? null : prepareAnalyze(messages, baseMap, seedState)
-    const name = background?.personaName || [...messages].reverse().find(m => m.role === 'user' && m.name)?.name
     let userPrompt = update?.prompt ?? ''
     const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.boundCount ? ` + ${background.boundCount} character-bound lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing)' : ''}${background?.boundIncomplete ? ' (some character-bound lore missing)' : ''}`
 
@@ -1171,7 +1221,7 @@ async function runAnalysis(
               SMALL_REBUILD_TOKENS)
             check()
             return retry
-          })
+          }, player)
         } catch (err) {
           check()
           if (!rebuildOutputLimited(err)) throw err
@@ -1214,9 +1264,12 @@ async function runAnalysis(
           rebuilt = {state:result.state,map:result.map}
         }
         if (activeController.signal.aborted || myEpoch !== rt.epoch) return
+        const savedCt = recordedTurn(record.internalState)
+        const priorCt = savedCt && /^\d+$/.test(savedCt) && Number.isSafeInteger(Number(savedCt)) && Number(savedCt) > 0
+          ? String(Number(savedCt) - 1) : branchTurn(prior,record)
         replacement = {targetId:latestSource.id,inputHash:turnInputHash(recoverySource),
           state:{...rebuilt.map, analyzedMessageId:prior.at(-1)?.id ?? null},
-          archives:{local:[],region:[],world:[]},internalState:rebuilt.state}
+          archives:{local:[],region:[],world:[]},internalState:applyAnalyzeState(rebuilt.state,{world:{ct:priorCt}})}
       }
       const selected = await readRecentMessages(rt.chatId, true, latestSource.id)
       if (prefixHash && selected.latestSource?.id === latestSource.id && sameStoryInput(recoverySource.slice(0,-1), selected.sources.slice(0,-1))) {
@@ -1239,8 +1292,12 @@ async function runAnalysis(
       const content = await generate(chosen, editing ? EDIT_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT,
         userPrompt, editing ? 8192 : 16384)
       if (activeController.signal.aborted || myEpoch !== rt.epoch) return
-      const next = finishAnalyze(content, baseMap, seedState, update.nextCt)
-      nextInternalState = next.state
+      const next = finishAnalyze(content, baseMap, seedState, update.nextCt, name)
+      // All endings of an already committed reply share its turn, including
+      // legacy zero or annotated counters that have no numeric predecessor.
+      const sameTurn = replacement && record.sourceRevision?.id === latestSource.id ? recordedTurn(record.internalState) : undefined
+      nextInternalState = sameTurn !== undefined && recordedTurn(next.state) !== sameTurn
+        ? applyAnalyzeState(next.state,{world:{ct:sameTurn}}) : next.state
       patchedAtlas = next.map
       noStoryChanges = next.noStoryChanges
       outputChars = content.length
@@ -1254,7 +1311,7 @@ async function runAnalysis(
         if (usedDraft) await spindle.userStorage.delete(usedDraft,rt.userId)
         throw new Error('Rebuild returned an empty reconstruction. Previous Atlas kept.')
       }
-      nextInternalState = next.state
+      nextInternalState = applyAnalyzeState(next.state,{world:{ct:branchTurn(sources,record)}})
       patchedAtlas = next.map
       outputChars = next.chars
     }
@@ -1526,11 +1583,12 @@ function registerSimulationInterceptor(): void {
         if (history.tailMayBePartial && turnStart(history.sources) === 0) history = await readRecentMessages(rt.chatId, true)
         const base = replacementBase(record, history.sources)
         if (!base) return messages
-        snapshot = base.internalState
+        snapshot = onscreenThoughts(base.internalState, latestPlayerName(history.sources))
         atlas = base.state
       } else if (record.sourceRevision && spindle.permissions.has('chat_mutation')) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id)
         if (!active.latestSource || !sameSourceRevision(record.sourceRevision, active.latestSource)) return messages
+        snapshot = onscreenThoughts(snapshot, latestPlayerName(active.sources))
         if (isReplacementGeneration(context.generationType) && typeof target === 'string' && active.sources.some(row => row.id === target)) return messages
       }
       const prepared = prepareSimulationInterceptorResult(messages, snapshot, atlas)
@@ -1734,9 +1792,11 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
         reasoningMode: userConfig.reasoningMode ?? 'inherit',
       }
       let viewState = record.state
+      let viewInternal = record.internalState
       if (!loadError && !record.state.stale && record.sourceRevision && spindle.permissions.has('chat_mutation')) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id)
         if (active.latestSource && !sameSourceRevision(record.sourceRevision, active.latestSource)) viewState = pendingSwipeState(record)
+        if (viewInternal) viewInternal = onscreenThoughts(viewInternal, latestPlayerName(active.sources))
       }
       const statusMessage = rt.busy
         ? 'Checking the simulation…'
@@ -1756,7 +1816,7 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
           connections,
           state: viewState,
           archives: record.archives,
-          internalState: record.internalState,
+          internalState: viewInternal,
           busy: rt.busy,
           statusMessage: loadError ?? statusMessage,
           error: loadError,

@@ -94,6 +94,13 @@ test.each([{ledgerStage}, {allowRetry: false}])('reserved calls are unavailable 
   expect(run.journal.at(-1)?.steps.map(s => s.id)).toEqual(['personal'])
 })
 
+test('repairing a location retains valid interviews for newly arrived NPCs', async () => {
+  const simulation = {thoughts:{Ada:{tQ1:'Stay'}}, onscreen:{Ada:{move:'Wait'}}, ...invalidLocation}
+  const run = staged([patch(), patch(simulation), patch(location), patch()])
+  expect((await run.result).state.sections.thoughts).toContain('Stay')
+  expect(run.calls.map(call => call.id)).toEqual(['personal','simulation','simulation','map'])
+})
+
 test('generation and validation share a single retry across all stages', async () => {
   const run = staged([new Error('Incomplete'), patch(), patch(invalidLocation)], {shouldRetry: () => true})
   await expect(run.result).rejects.toThrow(/simulation:.*Invalid locations/)
@@ -172,21 +179,24 @@ test('corrupted checkpoint invalidates its whole suffix, preserving the validate
 
 test('all 18 sections survive a grouped rebuild with over 75k characters and no extra calls', async () => {
   const body = 'Established detail. '.repeat(1900)
-  const personal = { entity_state:{Ada:{persona:body}}, entityMem:{Ada:['Ferry crossing']}, thoughts:{Ada:{tQ1:'Return'}},
+  const personal = { entity_state:{Ada:{persona:body}}, entityMem:{Ada:['Ferry crossing']},
     dam:{'Ada→Ben':{intent:'Help'}}, pair:{'Ada↔Ben':{mode:'WARM'}}, inv:{items:{compass:{name:'Compass'}}} }
-  const simulation = { world:{loc:'Wharf'}, onscreen:{Ada:{move:'Wait'}}, offscreen_agendas:{Ben:{loc:'Bank'}}, ...location,
+  const simulation = { thoughts:{Ada:{tQ1:'Return'}, Ben:{tQ1:'Absent'}, Sam:{tQ1:'Player secret'}}, world:{loc:'Wharf'}, onscreen:{Ada:{move:'Wait'}, Sam:{move:'Stay'}}, offscreen_agendas:{Ben:{loc:'Bank'}}, ...location,
     reputation:{Guild:{standing:'Trusted'}}, tracks:{main:'Return'}, arc:{info:'Cross'}, leads:{active_leads:{append:['Visit port']}},
     chekhov:{chamber:{append:['Letter']}}, story_notes:{threads:body}, notebook:{ent:{append:['Tide out']}}, vent:{vent:'Wait'} }
-  const run = staged([patch(personal), patch(simulation), patch({}, {...region, localZones:[home]})])
+  const run = staged([patch(personal), patch(simulation), patch({}, {...region, localZones:[home]})], {playerName:'Sam'})
   const result = await run.result
   expect(Object.keys(result.state.sections).sort()).toEqual([...Object.keys(personal), ...Object.keys(simulation)].sort())
+  expect(result.state.sections.thoughts).toContain('Return')
+  expect(result.state.sections.thoughts).not.toContain('Absent')
+  expect(result.state.sections.thoughts).not.toContain('Player secret')
   expect(result.chars).toBeGreaterThan(75000)
   expect(run.calls.map(c => c.id)).toEqual(stages)
 })
 
 test.each([
   {stage:'personal', replies:[patch({onscreen:{Ada:{move:'Stay'}}})], key:'statePatch.onscreen'},
-  {stage:'simulation', replies:[patch(), patch({thoughts:{Ada:{tQ1:'Wait'}}})], key:'statePatch.thoughts'},
+  {stage:'personal', replies:[patch({thoughts:{Ada:{tQ1:'Wait'}}})], key:'statePatch.thoughts'},
   {stage:'map', replies:[patch(), patch(), patch({world:{loc:'Wharf'}})], key:'statePatch.world'},
   {stage:'personal', replies:[JSON.stringify({statePatch:{},mapPatch:{},ledger:'reveal'})], key:'ledger'},
 ])('$stage rejects writes outside its scope ($key)', async ({replies, key}) => {

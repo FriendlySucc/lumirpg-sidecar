@@ -1,5 +1,5 @@
 import {
-  applyStateDelta, decodeText, escapeText, onlyKeys, plainObject, RECORDS, SCALAR_FIELDS, sectionRoot,
+  applyStateDelta, decodeText, escapeText, isEmptySection, onlyKeys, plainObject, RECORDS, SCALAR_FIELDS, sectionRoot,
   SECTION_CONTAINERS, SECTION_SCALAR_CHILDREN, STATE_SECTIONS, type InternalState, type XmlNode,
 } from './internal-state.js'
 import { INVENTORY_FORMAT, ITEM_FIELDS, ITEM_CATEGORIES, ITEM_PLACEMENTS } from './inventory-contract.js'
@@ -520,9 +520,28 @@ function writeSection(root: Children, name: string, patch: unknown): void {
   }
 }
 
+/** Keep interviews belonging to the final scene roster, preserving each retained XML row. */
+export function onscreenThoughts(state: InternalState, player?: string | null): InternalState {
+  const xml = state.sections.thoughts
+  if (!xml || isEmptySection(xml, 'thoughts')) return state
+  function nameOf(source: string, row: XmlNode) {
+    const names = direct(row, 'name')
+    return names.length === 1 ? scalar(source, names[0]) : undefined
+  }
+  const roster = state.sections.onscreen
+  const present = new Set(roster ? direct(sectionRoot(roster, 'onscreen'), 'ent_on').map(row => nameOf(roster, row)) : [])
+  const root = sectionRoot(xml, 'thoughts')
+  const rows = direct(root, 'ent_think').filter(row => {
+    const name = nameOf(xml, row)
+    return name && name !== player && present.has(name)
+  })
+  const thoughts = xml.slice(0, root.openEnd) + rows.map(row => xml.slice(row.start, row.end)).join('') + xml.slice(root.closeStart)
+  return thoughts === xml ? state : {...state, sections:{...state.sections, thoughts}}
+}
+
 /** Sparse JSON view, not a serialization format for InternalState. */
 export function projectAnalyzeState(current: InternalState): Record<string, View> {
-  const { sections } = applyStateDelta(current, {})
+  const { sections } = onscreenThoughts(applyStateDelta(current, {}))
   const out: Record<string, View> = {}
   for (const [name, xml] of Object.entries(sections)) {
     const node = sectionRoot(xml, name)
@@ -532,7 +551,12 @@ export function projectAnalyzeState(current: InternalState): Record<string, View
 }
 
 /** Return the UI/RP state; a rejected patch never modifies the caller's copy. */
-export function applyAnalyzeState(current: InternalState, patch: unknown): InternalState {
+export function applyAnalyzeState(current: InternalState, patch: unknown, player?: string | null): InternalState {
+  return onscreenThoughts(applyAnalyzeFields(onscreenThoughts(current, player), patch), player)
+}
+
+/** Compact Rebuild assembles independent sections before validating their shared roster. */
+export function applyAnalyzeFields(current: InternalState, patch: unknown): InternalState {
   const next = applyStateDelta(current, {})
   const changes = plainObject(patch, 'state patch')
   onlyKeys(changes, STATE_SECTIONS, 'state patch')

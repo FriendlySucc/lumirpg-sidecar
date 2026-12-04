@@ -241,13 +241,25 @@ test('empty edits do not seed absent groups; adding children must not hide non-p
   expect(applyAnalyzeState(blank, { leads: { usable: { append: ['Arrived'] } } }).sections.leads).toBe(blank.sections.leads.replace('</usable>', '<lead>Arrived</lead></usable>'))
 })
 
+test('thoughts follow the final roster without erasing omitted answers or offscreen continuity', () => {
+  const base = applyAnalyzeState({sections:{}}, {onscreen:{A:{move:'Wait'}, B:{move:'Stay'}},
+    thoughts:{A:{tQ1:'Depart'}, B:{tQ1:'Watch'}}, entityMem:{A:['Crossed river']}})
+  const next = applyAnalyzeState(base, {thoughts:{A:{tQ2:'Gone'}, Stranger:{tQ1:'Never met'}},
+    offscreen_agendas:{A:{$from:'onscreen',agenda:'Deliver letter'}}})
+  const view = projectAnalyzeState(next)
+  expect(view.thoughts).toEqual({B:{tQ1:'Watch'}})
+  expect(view.offscreen_agendas.A).toMatchObject({agenda:'Deliver letter'})
+  expect(view.entityMem.A).toEqual(['Crossed river'])
+  expect(base.sections.thoughts).toContain('Depart')
+})
+
 test('all 18 canonical sections can be seeded, migrated and projected without a state or Ledger wrapper', () => {
   const directAndNamed = {
     world: { ct: '28', date: 'Nov 17' }, inv: { inv: 'Tea & bread', titles: 'Visitor', status: 'rested' },
     onscreen: { 'Kris⠀Lyons': { parrott: 'calm', residualMood: 'relief', move: 'sit' } },
     offscreen_agendas: { Jo: { loc: 'Port', mood: 'ready', goal: 'Deliver letter' } },
     entity_state: { Jo: { fontColor: '#abcdef', look: 'Hat', private: 'from the port' } },
-    thoughts: { Jo: { tQ1: 'Return', tQ5: 'Tomorrow' } }, entityMem: { Jo: ['Saw a ferry'] },
+    thoughts: { 'Kris⠀Lyons': { tQ1: 'Return', tQ5: 'Tomorrow' } }, entityMem: { Jo: ['Saw a ferry'] },
     dam: { 'Jo→Kris⠀Lyons': { sluice: 'E:s L:o' } }, pair: { 'Kris⠀Lyons↔Jo': { wall: 'distance' } },
     locations: { loc_load: { '#17': { map_id: 'Docks' } } }, reputation: { Port: { standing: 'Trusted' } },
     arc: { info: 'Return', ten: 'Storm' }, story_notes: { GremlinNote: 'Ship', motives: 'Find Jo' }, vent: { vent: 'Stand by' },

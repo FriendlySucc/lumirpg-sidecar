@@ -1856,8 +1856,26 @@ function writeSection(root, name, patch) {
       setLeaf(root, single(root.node, key), key, value);
   }
 }
+function onscreenThoughts(state, player) {
+  const xml = state.sections.thoughts;
+  if (!xml || isEmptySection(xml, "thoughts"))
+    return state;
+  function nameOf(source, row) {
+    const names = direct(row, "name");
+    return names.length === 1 ? scalar(source, names[0]) : undefined;
+  }
+  const roster = state.sections.onscreen;
+  const present = new Set(roster ? direct(sectionRoot(roster, "onscreen"), "ent_on").map((row) => nameOf(roster, row)) : []);
+  const root = sectionRoot(xml, "thoughts");
+  const rows = direct(root, "ent_think").filter((row) => {
+    const name = nameOf(xml, row);
+    return name && name !== player && present.has(name);
+  });
+  const thoughts = xml.slice(0, root.openEnd) + rows.map((row) => xml.slice(row.start, row.end)).join("") + xml.slice(root.closeStart);
+  return thoughts === xml ? state : { ...state, sections: { ...state.sections, thoughts } };
+}
 function projectAnalyzeState(current) {
-  const { sections } = applyStateDelta(current, {});
+  const { sections } = onscreenThoughts(applyStateDelta(current, {}));
   const out = {};
   for (const [name, xml] of Object.entries(sections)) {
     const node = sectionRoot(xml, name);
@@ -1865,7 +1883,10 @@ function projectAnalyzeState(current) {
   }
   return out;
 }
-function applyAnalyzeState(current, patch) {
+function applyAnalyzeState(current, patch, player) {
+  return onscreenThoughts(applyAnalyzeFields(onscreenThoughts(current, player), patch), player);
+}
+function applyAnalyzeFields(current, patch) {
   const next = applyStateDelta(current, {});
   const changes = plainObject(patch, "state patch");
   onlyKeys(changes, STATE_SECTIONS, "state patch");
@@ -2531,7 +2552,7 @@ var THOUGHT_QUESTIONS = [
   ["tQ4", "Q4", "Why do you care?"],
   ["tQ5", "Q5", "If you could speak your mind right now, what would you actually say?"]
 ];
-var CAST_THOUGHTS_RULES = `Thoughts are private in-character simulation answers, not the model's reasoning. Review all five for each tracked active NPC, on or off screen. Answer in the character's voice and from their own knowledge. For off-screen NPCs, Q2 refers to what they personally experienced or learned, not the player's latest scene. Complete all five fields for new or partial interviews; for quiet or uncertain NPCs use a short situated answer, not a fabricated incident or revelation. Leave ended/inactive characters' old answers alone. Never decide the player character's thoughts, words or choices. Use one short sentence or phrase per answer:
+var CAST_THOUGHTS_RULES = `Thoughts are private in-character simulation answers, not the model's reasoning. Review all five only for NPCs on the final onscreen roster. Exclude the player, departed NPCs and offscreen cast. Answer in the NPC's voice using only their own knowledge. Complete all five fields for new or partial interviews; for quiet or uncertain NPCs use a short situated answer, not a fabricated incident or revelation. Never decide the player character's thoughts, words or choices. Use one short sentence or phrase per answer:
 ${THOUGHT_QUESTIONS.map(([field, , question]) => `${field}: ${question}`).join(`
 `)}`;
 
@@ -2556,7 +2577,7 @@ ${m.content}`;
     const inner = xml.replace(/^<state:[^>]+>|<\/state:[^>]+>$/g, "").trim();
     return Boolean(inner && inner !== "\u2205" && inner !== "\xD8");
   }).length;
-  const stateInitNote = populatedSections <= 2 ? `INITIALIZATION PASS: Most state sections are empty. Seed EVERY section supported by story and backstory, including offscreen_agendas and thoughts for the wider branch cast.
+  const stateInitNote = populatedSections <= 2 ? `INITIALIZATION PASS: Most state sections are empty. Seed EVERY section supported by story and backstory, including offscreen_agendas for the wider branch cast and thoughts only for onscreen NPCs.
 ` : "";
   const cleanBg = typeof backgroundContext === "string" && backgroundContext.trim() ? backgroundContext.trim() : null;
   const bgSection = cleanBg ? `
@@ -2653,12 +2674,12 @@ function ownPatch(raw, part) {
   const value = Object.hasOwn(raw, part) ? raw[part] : undefined;
   return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
-var REBUILD_PROTOCOL = 3;
+var REBUILD_PROTOCOL = 4;
 var SMALL_REBUILD_TOKENS = 8192;
 var LARGE_INPUT_CHARS = 48000;
 var OUTPUT_TOKENS = 16384;
 var MAX_STEP_CHARS = 80000;
-var PERSONAL = ["entity_state", "entityMem", "thoughts", "dam", "inv", "pair"];
+var PERSONAL = ["entity_state", "entityMem", "dam", "inv", "pair"];
 var SIMULATION = STATE_SECTIONS.filter((key) => !PERSONAL.includes(key));
 var MAP_KEYS = [...SCALES, "localZones"];
 function needsStagedRebuild(messages, background, priorSize = 0) {
@@ -2717,7 +2738,8 @@ function planRepair(raw, scope, base, prepare) {
     try {
       const proposal = { statePatch: {}, mapPatch: {}, [scope.part]: { [key]: value } };
       const next = prepare(base, proposal);
-      checkRepair(scope, { kept: {}, required: { [key]: value } }, base, next, proposal);
+      if (key !== "thoughts")
+        checkRepair(scope, { kept: {}, required: { [key]: value } }, base, next, proposal);
       kept[key] = value;
     } catch {
       required[key] = value;
@@ -2764,7 +2786,7 @@ async function runRebuildPipeline(options) {
   const saved = options.saved;
   const existing = saved?.key === options.key && Array.isArray(saved.steps) ? saved.steps : [];
   const steps = [];
-  let draft = options.seed;
+  let draft = { ...options.seed, state: onscreenThoughts(options.seed.state, options.playerName) };
   let canReuse = options.resumable !== false;
   let retryAvailable = options.allowRetry !== false && !options.ledgerStage;
   const transcript = options.messages.map((m, i) => `[${i + 1} ${m.role}${m.name ? ` (${m.name})` : ""}]
@@ -2859,7 +2881,7 @@ Correct this step only. Already retained: ${Object.keys(repair.kept).join(", ") 
   for (const [id, keys] of [["personal", PERSONAL], ["simulation", SIMULATION]]) {
     const view = projectAnalyzeState(draft.state);
     const prior = Object.fromEntries(keys.filter((key) => view[key]).map((key) => [key, view[key]]));
-    const task = id === "personal" ? `Reconstruct supported profiles, enduring memories, directional relationships, bonds, inventory and condition. ${CAST_THOUGHTS_RULES}` : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. For other eligible NPCs record usual or last known whereabouts, using Unknown when unsupported. Mark inferred low-impact routines as simulated. For each faction record the deed and how it learned of it.
+    const task = id === "personal" ? `Reconstruct supported profiles, enduring memories, directional relationships, bonds, inventory and condition.` : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. ${CAST_THOUGHTS_RULES} For other eligible NPCs record usual or last known whereabouts, using Unknown when unsupported. Mark inferred low-impact routines as simulated. For each faction record the deed and how it learned of it.
 Validated identities and anchors: ${JSON.stringify(sceneReference(view))}`;
     const prompt = `${CAST}
 ${task}
@@ -2870,6 +2892,7 @@ Only reconstruct statePatch keys: ${keys.join(", ")}. mapPatch must be empty.
 Prior scoped state: ${JSON.stringify(prior)}`;
     await step(id, prompt, { part: "statePatch", keys });
   }
+  draft = { ...draft, state: onscreenThoughts(draft.state, options.playerName) };
   const atlas = { maps: draft.map.maps, chartedZones: draft.map.chartedZones?.map(({ id, name }) => ({ id, name })) };
   const mapPrompt = `Create the private GM map. Preserve named hubs, confirmed routes and stable IDs at local, region and world scale. Chart lore-supported districts and ordinary connections with basis:"charted". Build a connected playable active floor plan and up to three relevant inactive plans in localZones, including the known home when applicable. Inactive plans have no player or current tile. Charting never proves visits, access, secret rooms or private knowledge. Use confirmed, last_known or simulated NPC pins at the most precise supported scale. Unknown whereabouts get no pin.
 ${ANALYZE_MAP_FORMAT}
@@ -3016,7 +3039,7 @@ function prepareAnalyze(turn, map, state) {
   const nextCt = typeof ct === "string" && /^\d+$/.test(ct) && Number.isSafeInteger(Number(ct) + 1) ? String(Number(ct) + 1) : undefined;
   return { prompt, nextCt };
 }
-function finishAnalyze(content, map, state, nextCt) {
+function finishAnalyze(content, map, state, nextCt, player) {
   const result = extractJsonObject(content);
   if (!isObject(result.statePatch) || !isObject(result.mapPatch) || Object.keys(result).some((k) => !["statePatch", "mapPatch", "tier"].includes(k)) || "tier" in result && (typeof result.tier !== "string" || !["micro", "social", "scene", "timeskip"].includes(result.tier))) {
     throw new Error("Analyze expects only statePatch and mapPatch objects (empty objects are valid).");
@@ -3037,7 +3060,7 @@ function finishAnalyze(content, map, state, nextCt) {
       throw new Error("Invalid world patch; expected changed scalar fields.");
     patch.world = { ...isObject(patch.world) ? patch.world : {}, ct: nextCt };
   }
-  return { state: applyAnalyzeState(state, patch), map: applyAnalyzeMap(map, result.mapPatch), noStoryChanges };
+  return { state: applyAnalyzeState(state, patch, player), map: applyAnalyzeMap(map, result.mapPatch), noStoryChanges };
 }
 
 // src/state-storage.ts
@@ -3590,6 +3613,18 @@ class RejectedCheckpoint extends Error {
     this.current = current;
   }
 }
+function playerPinName(state) {
+  for (const layer of Object.values(state.maps)) {
+    for (const tile of layer.tiles) {
+      const player = tile?.pins?.find((pin) => pin?.isPlayer && pin.name);
+      if (player)
+        return player.name;
+    }
+  }
+}
+function latestPlayerName(source) {
+  return [...source].reverse().find((row) => row.role === "user" && row.name?.trim())?.name?.trim();
+}
 async function loadChatRecord(rt) {
   if (rt.commitInFlight) {
     if (rt.record)
@@ -3630,14 +3665,14 @@ async function loadChatRecord(rt) {
           region: Array.isArray(raw.archives?.region) ? raw.archives.region : [],
           world: Array.isArray(raw.archives?.world) ? raw.archives.world : []
         },
-        internalState: raw.internalState === undefined ? undefined : raw.schema === 2 ? decodeStoredState(raw.internalState) : applyStateDelta(raw.internalState, {}),
+        internalState: raw.internalState === undefined ? undefined : onscreenThoughts(raw.schema === 2 ? decodeStoredState(raw.internalState) : applyStateDelta(raw.internalState, {}), playerPinName(s)),
         sourceRevision: raw.sourceRevision,
         processedGenerationId: raw.processedGenerationId
       };
       const previous = raw.previousTurn;
       if (raw.schema === 2 && previous && previous.targetId === s.analyzedMessageId && previous.state?.chatId === rt.chatId && previous.state.version === 1 && !previous.state.stale && previous.state.analyzedMessageId !== previous.targetId && /^[a-f0-9]{64}$/.test(previous.inputHash) && ["local", "region", "world"].every((scale) => validCheckpointLayer(previous.state.maps?.[scale], scale) && Array.isArray(previous.archives?.[scale]) && previous.archives[scale].every((layer) => validCheckpointLayer(layer, scale))) && validChartedZones(previous.state)) {
         try {
-          record.previousTurn = { ...previous, internalState: decodeStoredState(previous.internalState) };
+          record.previousTurn = { ...previous, internalState: onscreenThoughts(decodeStoredState(previous.internalState), playerPinName(previous.state)) };
         } catch {
           spindle.log.warn("LumiAtlas: invalid swipe checkpoint; the current save is unaffected.");
         }
@@ -3885,6 +3920,36 @@ function promptMessages(sources, clean = true) {
     const content = clean ? prepareMessageText(m.content) : m.content;
     return content ? [{ role: m.role, content, ...m.name?.trim() ? { name: m.name.trim() } : {} }] : [];
   });
+}
+function recordedTurn(state) {
+  const xml = state?.sections.world;
+  if (!xml)
+    return;
+  const fields = sectionRoot(xml, "world").children.filter((child) => child.name === "ct");
+  if (fields.length !== 1 || fields[0].children.length)
+    return;
+  return nodeText(xml, fields[0]).trim() || undefined;
+}
+function branchTurn(source, record) {
+  let later = 0;
+  for (let i = source.length - 1;i >= 0; i--) {
+    const row = source[i];
+    if (row.role !== "assistant")
+      continue;
+    let anchor = record?.sourceRevision && sameSourceRevision(record.sourceRevision, row) && !record.state.stale ? recordedTurn(record.internalState) : undefined;
+    if (anchor === undefined && row.content.includes("<internal_states")) {
+      try {
+        anchor = recordedTurn(migrateLastInternalState([row]));
+      } catch {}
+    }
+    if (anchor && /^\d+$/.test(anchor) && Number.isSafeInteger(Number(anchor) + later))
+      return String(Number(anchor) + later);
+    if (anchor && !later)
+      return anchor;
+    if (prepareMessageText(row.content))
+      later++;
+  }
+  return String(later);
 }
 function turnInputHash(sources) {
   return createHash2("sha256").update(JSON.stringify(sources.slice(Math.max(0, turnStart(sources) - 1), -1))).digest("hex");
@@ -4153,7 +4218,12 @@ function extractResponseContent(result) {
   return "";
 }
 function hasAtlasContent(state, map) {
-  return Object.entries(state?.sections ?? {}).some(([name, xml]) => !isEmptySection(xml, name)) || Object.values(map.maps).some((layer) => layer.tiles.length > 0) || Boolean(map.chartedZones?.length);
+  return Object.entries(state?.sections ?? {}).some(([name, xml]) => {
+    if (isEmptySection(xml, name))
+      return false;
+    const children = sectionRoot(xml, name).children;
+    return name !== "world" || children.length !== 1 || children[0].name !== "ct";
+  }) || Object.values(map.maps).some((layer) => layer.tiles.length > 0) || Boolean(map.chartedZones?.length);
 }
 function applyRebuildProposal({ state: seedState, map: baseMap }, parsed, staged = false) {
   if (staged)
@@ -4162,11 +4232,11 @@ function applyRebuildProposal({ state: seedState, map: baseMap }, parsed, staged
   let nextInternalState = applyStateDelta(seedState, rest);
   if (locations !== undefined) {
     const legacy = typeof locations === "string" || locations && typeof locations === "object" && ["ops", "operations"].some((key) => Object.hasOwn(locations, key));
-    nextInternalState = legacy ? applyStateDelta(nextInternalState, { locations }) : applyAnalyzeState(nextInternalState, { locations });
+    nextInternalState = legacy ? applyStateDelta(nextInternalState, { locations }) : applyAnalyzeFields(nextInternalState, { locations });
   }
   if (inv !== undefined) {
     if (inv && typeof inv === "object" && !Array.isArray(inv) && !Object.keys(inv).some((key) => ["fields", "ops", "operations"].includes(key))) {
-      nextInternalState = applyAnalyzeState(nextInternalState, { inv });
+      nextInternalState = applyAnalyzeFields(nextInternalState, { inv });
     } else {
       const before = nextInternalState.sections.inv;
       nextInternalState = applyStateDelta(nextInternalState, { inv });
@@ -4177,7 +4247,7 @@ function applyRebuildProposal({ state: seedState, map: baseMap }, parsed, staged
   }
   return { state: nextInternalState, map: applyMapDelta(baseMap, parsed.mapPatch) };
 }
-async function finishCompactRebuild(raw, seed, repair) {
+async function finishCompactRebuild(raw, seed, repair, player) {
   const proposal = extractUnifiedDelta(raw);
   let draft = seed;
   let chars = raw.length;
@@ -4213,7 +4283,7 @@ async function finishCompactRebuild(raw, seed, repair) {
   }
   if (draft.map.chartedZones?.some((zone) => zone.id === draft.map.maps.local.id))
     throw new Error("Active map duplicates an inactive local plan. Previous Atlas kept.");
-  return { ...draft, chars };
+  return { ...draft, state: onscreenThoughts(draft.state, player), chars };
 }
 function rebuildDraftPath(chatId, prefix) {
   return `lumi-atlas-v2/rebuild-drafts/${prefix ? "prefix/" : ""}${chatId}.json`;
@@ -4294,7 +4364,8 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
     const editing = editInstruction !== undefined;
     if (editing && heavy)
       throw new Error("Analyze or Rebuild this chat before requesting an Atlas edit.");
-    let fullRead = heavy;
+    const repairCounter = !editing && !heavy && recordedTurn(record.internalState) === undefined;
+    let fullRead = heavy || repairCounter;
     let history = await readRecentMessages(rt.chatId, fullRead, expected?.messageId);
     if (!heavy && history.tailMayBePartial && turnStart(history.sources) === 0) {
       fullRead = true;
@@ -4364,8 +4435,12 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
     const background = heavy ? await readStoryBackground(rt.chatId, rt.userId, chatMeta.character_id ?? undefined, chatMeta.metadata?.chat_world_book_ids, () => myEpoch !== rt.epoch || !expected && Boolean(rt.generation)) : null;
     if (myEpoch !== rt.epoch || !expected && rt.generation)
       return;
+    const name = background?.personaName || latestPlayerName(sources) || playerPinName(baseMap);
+    seedState = onscreenThoughts(seedState, name);
+    if (repairCounter && !recoverySource && recordedTurn(seedState) === undefined) {
+      seedState = applyAnalyzeState(seedState, { world: { ct: branchTurn(sources.slice(0, start), record) } });
+    }
     let update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy || recoverySource ? null : prepareAnalyze(messages, baseMap, seedState);
-    const name = background?.personaName || [...messages].reverse().find((m) => m.role === "user" && m.name)?.name;
     let userPrompt = update?.prompt ?? "";
     const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ""}${background?.boundCount ? ` + ${background.boundCount} character-bound lorebook entries` : ""}${background?.attachedIncomplete ? " (some attached lore missing)" : ""}${background?.boundIncomplete ? " (some character-bound lore missing)" : ""}`;
     controller = new AbortController;
@@ -4519,7 +4594,7 @@ async function runAnalysis(rt, mode, trigger, origin, expected, editInstruction)
 CORRECTION: return a patch for ${only} only. All other parts of the first draft are already validated. Diagnostic (data): ${JSON.stringify(reason.slice(0, 480))}`, SMALL_REBUILD_TOKENS);
             check();
             return retry;
-          });
+          }, player);
         } catch (err) {
           check();
           if (!rebuildOutputLimited(err))
@@ -4583,12 +4658,14 @@ CORRECTION: return a patch for ${only} only. All other parts of the first draft 
         }
         if (activeController.signal.aborted || myEpoch !== rt.epoch)
           return;
+        const savedCt = recordedTurn(record.internalState);
+        const priorCt = savedCt && /^\d+$/.test(savedCt) && Number.isSafeInteger(Number(savedCt)) && Number(savedCt) > 0 ? String(Number(savedCt) - 1) : branchTurn(prior, record);
         replacement = {
           targetId: latestSource.id,
           inputHash: turnInputHash(recoverySource),
           state: { ...rebuilt.map, analyzedMessageId: prior.at(-1)?.id ?? null },
           archives: { local: [], region: [], world: [] },
-          internalState: rebuilt.state
+          internalState: applyAnalyzeState(rebuilt.state, { world: { ct: priorCt } })
         };
       }
       const selected = await readRecentMessages(rt.chatId, true, latestSource.id);
@@ -4612,8 +4689,9 @@ CORRECTION: return a patch for ${only} only. All other parts of the first draft 
       const content = await generate(chosen, editing ? EDIT_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT, userPrompt, editing ? 8192 : 16384);
       if (activeController.signal.aborted || myEpoch !== rt.epoch)
         return;
-      const next = finishAnalyze(content, baseMap, seedState, update.nextCt);
-      nextInternalState = next.state;
+      const next = finishAnalyze(content, baseMap, seedState, update.nextCt, name);
+      const sameTurn = replacement && record.sourceRevision?.id === latestSource.id ? recordedTurn(record.internalState) : undefined;
+      nextInternalState = sameTurn !== undefined && recordedTurn(next.state) !== sameTurn ? applyAnalyzeState(next.state, { world: { ct: sameTurn } }) : next.state;
       patchedAtlas = next.map;
       noStoryChanges = next.noStoryChanges;
       outputChars = content.length;
@@ -4627,7 +4705,7 @@ CORRECTION: return a patch for ${only} only. All other parts of the first draft 
           await spindle.userStorage.delete(usedDraft, rt.userId);
         throw new Error("Rebuild returned an empty reconstruction. Previous Atlas kept.");
       }
-      nextInternalState = next.state;
+      nextInternalState = applyAnalyzeState(next.state, { world: { ct: branchTurn(sources, record) } });
       patchedAtlas = next.map;
       outputChars = next.chars;
     }
@@ -4890,12 +4968,13 @@ function registerSimulationInterceptor() {
         const base = replacementBase(record, history.sources);
         if (!base)
           return messages;
-        snapshot = base.internalState;
+        snapshot = onscreenThoughts(base.internalState, latestPlayerName(history.sources));
         atlas = base.state;
       } else if (record.sourceRevision && spindle.permissions.has("chat_mutation")) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id);
         if (!active.latestSource || !sameSourceRevision(record.sourceRevision, active.latestSource))
           return messages;
+        snapshot = onscreenThoughts(snapshot, latestPlayerName(active.sources));
         if (isReplacementGeneration(context.generationType) && typeof target === "string" && active.sources.some((row) => row.id === target))
           return messages;
       }
@@ -5078,10 +5157,13 @@ spindle.onFrontendMessage(async (payload, userId, frontendSessionId) => {
         reasoningMode: userConfig.reasoningMode ?? "inherit"
       };
       let viewState = record.state;
+      let viewInternal = record.internalState;
       if (!loadError && !record.state.stale && record.sourceRevision && spindle.permissions.has("chat_mutation")) {
         const active = await readRecentMessages(rt.chatId, false, record.sourceRevision.id);
         if (active.latestSource && !sameSourceRevision(record.sourceRevision, active.latestSource))
           viewState = pendingSwipeState(record);
+        if (viewInternal)
+          viewInternal = onscreenThoughts(viewInternal, latestPlayerName(active.sources));
       }
       const statusMessage = rt.busy ? "Checking the simulation\u2026" : viewState.stale ? viewState.staleReason : record.state.analyzedMessageId ? `Current: ${record.state.currentLocation}` : "Ready to chart. Click Analyze to build the 3-layer Atlas.";
       sendToUI(userId, {
@@ -5092,7 +5174,7 @@ spindle.onFrontendMessage(async (payload, userId, frontendSessionId) => {
         connections,
         state: viewState,
         archives: record.archives,
-        internalState: record.internalState,
+        internalState: viewInternal,
         busy: rt.busy,
         statusMessage: loadError ?? statusMessage,
         error: loadError

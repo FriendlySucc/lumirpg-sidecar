@@ -1,6 +1,6 @@
 import { extractJsonObject, isMapId, SCALES } from './geometry.js'
 import type { AtlasState, MapLayer } from './types.js'
-import { ANALYZE_STATE_FORMAT, projectAnalyzeState } from './analyze-state.js'
+import { ANALYZE_STATE_FORMAT, onscreenThoughts, projectAnalyzeState } from './analyze-state.js'
 import { CAST_THOUGHTS_RULES } from './cast-simulation.js'
 import { ANALYZE_MAP_FORMAT } from './analyze-map.js'
 import type { PromptMessage } from './prompt.js'
@@ -22,12 +22,12 @@ function ownPatch(raw: Record<string, unknown>, part: keyof Proposal): Record<st
 
 export interface Reconstruction { state: InternalState; map: AtlasState }
 interface Checkpoint { key: string; steps: {id: string; output: string}[] }
-export const REBUILD_PROTOCOL = 3
+export const REBUILD_PROTOCOL = 4
 export const SMALL_REBUILD_TOKENS = 8192
 const LARGE_INPUT_CHARS = 48_000
 const OUTPUT_TOKENS = 16_384
 const MAX_STEP_CHARS = 80_000
-const PERSONAL = ['entity_state', 'entityMem', 'thoughts', 'dam', 'inv', 'pair']
+const PERSONAL = ['entity_state', 'entityMem', 'dam', 'inv', 'pair']
 const SIMULATION = STATE_SECTIONS.filter(key => !PERSONAL.includes(key))
 const MAP_KEYS = [...SCALES, 'localZones']
 
@@ -111,7 +111,8 @@ function planRepair(raw: string, scope: Scope, base: Reconstruction, prepare: Pi
     try {
       const proposal = {statePatch: {}, mapPatch: {}, [scope.part]: {[key]: value}}
       const next = prepare(base, proposal)
-      checkRepair(scope, {kept: {}, required: {[key]: value}}, base, next, proposal)
+      // A valid interview can only materialize once the sibling roster is merged.
+      if (key !== 'thoughts') checkRepair(scope, {kept: {}, required: {[key]: value}}, base, next, proposal)
       kept[key] = value
     } catch { required[key] = value }
   }
@@ -158,7 +159,7 @@ export async function runRebuildPipeline(options: PipelineOptions): Promise<Reco
   const saved = options.saved as Partial<Checkpoint> | null
   const existing = saved?.key === options.key && Array.isArray(saved.steps) ? saved.steps : []
   const steps: Checkpoint['steps'] = []
-  let draft = options.seed
+  let draft = {...options.seed, state:onscreenThoughts(options.seed.state, options.playerName)}
   let canReuse = options.resumable !== false
   let retryAvailable = options.allowRetry !== false && !options.ledgerStage
   const transcript = options.messages.map((m, i) => `[${i+1} ${m.role}${m.name ? ` (${m.name})` : ''}]\n${m.content}`).join('\n\n')
@@ -237,11 +238,12 @@ export async function runRebuildPipeline(options: PipelineOptions): Promise<Reco
     const view = projectAnalyzeState(draft.state)
     const prior = Object.fromEntries(keys.filter(key => view[key]).map(key => [key, view[key]]))
     const task = id === 'personal'
-      ? `Reconstruct supported profiles, enduring memories, directional relationships, bonds, inventory and condition. ${CAST_THOUGHTS_RULES}`
-      : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. For other eligible NPCs record usual or last known whereabouts, using Unknown when unsupported. Mark inferred low-impact routines as simulated. For each faction record the deed and how it learned of it.\nValidated identities and anchors: ${JSON.stringify(sceneReference(view))}`
+      ? `Reconstruct supported profiles, enduring memories, directional relationships, bonds, inventory and condition.`
+      : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. ${CAST_THOUGHTS_RULES} For other eligible NPCs record usual or last known whereabouts, using Unknown when unsupported. Mark inferred low-impact routines as simulated. For each faction record the deed and how it learned of it.\nValidated identities and anchors: ${JSON.stringify(sceneReference(view))}`
     const prompt = `${CAST}\n${task}\nDo not create Ledger state or rewards.\n${ANALYZE_STATE_FORMAT}\n${ENVELOPE}\nOnly reconstruct statePatch keys: ${keys.join(', ')}. mapPatch must be empty.\nPrior scoped state: ${JSON.stringify(prior)}`
     await step(id, prompt, {part: 'statePatch', keys})
   }
+  draft = {...draft, state:onscreenThoughts(draft.state, options.playerName)}
   const atlas = {maps: draft.map.maps, chartedZones: draft.map.chartedZones?.map(({id, name}) => ({id, name}))}
   const mapPrompt = `Create the private GM map. Preserve named hubs, confirmed routes and stable IDs at local, region and world scale. Chart lore-supported districts and ordinary connections with basis:"charted". Build a connected playable active floor plan and up to three relevant inactive plans in localZones, including the known home when applicable. Inactive plans have no player or current tile. Charting never proves visits, access, secret rooms or private knowledge. Use confirmed, last_known or simulated NPC pins at the most precise supported scale. Unknown whereabouts get no pin.\n${ANALYZE_MAP_FORMAT}\n${ENVELOPE}\nOnly mapPatch keys: ${MAP_KEYS.join(', ')}. Omit movePins. statePatch must be empty.\nValidated identities and anchors: ${JSON.stringify(sceneReference(projectAnalyzeState(draft.state)))}\nSaved atlas: ${JSON.stringify(atlas)}`
   await step('map', mapPrompt, {part: 'mapPatch', keys: MAP_KEYS})

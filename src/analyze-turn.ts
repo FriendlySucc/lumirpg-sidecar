@@ -70,7 +70,7 @@ export function prepareAnalyze(turn: PromptMessage[], map: AtlasState, state: In
   return {prompt, nextCt}
 }
 
-export function finishAnalyze(content: string, map: AtlasState, state: InternalState, nextCt?: string) {
+export function finishAnalyze(content: string, map: AtlasState, state: InternalState, nextCt?: string, player?: string | null) {
   const result = extractJsonObject(content)
   if (!isObject(result.statePatch) || !isObject(result.mapPatch) ||
       Object.keys(result).some(k => !['statePatch','mapPatch','tier'].includes(k)) ||
@@ -90,5 +90,5 @@ export function finishAnalyze(content: string, map: AtlasState, state: InternalS
     if ('world' in patch && !isObject(patch.world)) throw new Error('Invalid world patch; expected changed scalar fields.')
     patch.world = {...(isObject(patch.world) ? patch.world : {}), ct:nextCt}
   }
-  return {state:applyAnalyzeState(state,patch), map:applyAnalyzeMap(map,result.mapPatch), noStoryChanges}
+  return {state:applyAnalyzeState(state,patch,player), map:applyAnalyzeMap(map,result.mapPatch), noStoryChanges}
 }

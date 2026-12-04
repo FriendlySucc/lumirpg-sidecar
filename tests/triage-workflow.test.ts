@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { applyAnalyzeMap } from '../src/analyze-map.js'
 import { emptyAtlasState } from '../src/geometry.js'
 
 type Bag = Record<string, any>
@@ -24,13 +25,13 @@ function groupedResponse(stage: string) {
   const cast = (row: (i:number) => unknown) => Object.fromEntries(Array.from({length:36}, (_, i) => [`Actor ${i}`,row(i)]))
   switch (stage) {
     case 'personal': return {statePatch:{
-      entity_state:cast(i => ({persona:`Profile ${i}. ${'Observed trait '.repeat(24)}`})),
-      thoughts:cast(i => ({tQ1:`Thought ${i}. ${'Relevant inference '.repeat(22)}`})),
+      entity_state:cast(i => ({persona:`Profile ${i}. ${'Observed trait '.repeat(38)}`})),
       entityMem:cast(i => [`Memory ${i}. ${'Remembered event '.repeat(22)}`]),
       inv:{items:{compass:{name:'Brass compass',quantity:'1'}}},
       dam:{'Actor 0→Actor 1':{intent:'Help the crew'}}, pair:{'Actor 0↔Actor 1':{mode:'WARM'}},
     }, mapPatch:{}}
     case 'simulation': return {statePatch:{
+      thoughts:{'Ferry Captain':{tQ1:'Catch the tide.'}, 'Actor 35':{tQ1:'Not here.'}},
       world:{time:'Dusk',loc:'North Dock'}, onscreen:{'Ferry Captain':{move:'Wait'}},
       offscreen_agendas:cast(i => ({loc:'Reed Bank',agenda:`Agenda ${i}. ${'Inspect the ferry crossing. '.repeat(34)}`})),
       locations:{loc_rend:{bank:{name:'Reed Bank'}}}, reputation:{'Ferry Guild':{standing:'Trusted'}},
@@ -114,6 +115,27 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
 }
 
+test('swiping a legacy offset counter preserves the turn even without a previous checkpoint', async()=>{
+  const rows = [...old]
+  const h = await harness(rows)
+  rows[1] = {...rows[1],swipe_id:1,content:'An alternate ending.'}
+  expect((await h.run()).internalState.sections.world).toContain('<ct>28</ct>')
+  expect(h.requests).toHaveLength(1)
+  rows.push(msg('a2','assistant','The next turn.'))
+  expect((await h.run()).internalState.sections.world).toContain('<ct>29</ct>')
+})
+
+test('missing model counter is seeded from visible replies and advances on the next committed turn', async()=>{
+  const rows = [...old,msg('hidden-ct','assistant','Hidden.',true),msg('u2','user','Continue.'),msg('a2','assistant','Morning.')]
+  const h = await harness(rows,{})
+  h.result.next = {statePatch:{world:{fields:{time:'Morning'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).internalState.sections.world).toContain('<ct>2</ct>')
+  rows.push(msg('a3','assistant','Later.'))
+  h.result.next = quiet
+  expect((await h.run()).internalState.sections.world).toContain('<ct>3</ct>')
+  expect(h.requests).toHaveLength(2)
+})
+
 test('large Rebuild reloads over 75,000 characters from three calls with the full visible source', async()=>{
   const rows = longRows()
   rows.splice(3,0,msg('hidden','assistant','HiddenBranchMarker',true),msg('system','system','SystemOnlyMarker'))
@@ -144,12 +166,13 @@ test('large Rebuild reloads over 75,000 characters from three calls with the ful
   expect(loaded.internalState.sections).toEqual(result.internalState.sections)
   const sections = loaded.internalState.sections
   expect(Object.values<string>(sections).join('').length).toBeGreaterThan(75_000)
-  for (const [key,marker] of Object.entries({entity_state:'Profile 35.', thoughts:'Thought 35.', entityMem:'Memory 35.',
+  for (const [key,marker] of Object.entries({entity_state:'Profile 35.', thoughts:'Catch the tide.', entityMem:'Memory 35.',
     dam:'Help the crew', pair:'WARM', inv:'Brass compass', world:'North Dock', onscreen:'Ferry Captain',
     offscreen_agendas:'Agenda 35.', locations:'Reed Bank', reputation:'Trusted', tracks:'The crossing',
     arc:'Return to the docks', leads:'Visit port', chekhov:'Letter', story_notes:'Find the ferry', notebook:'Tide out', vent:'Stand by'})) {
     expect(sections[key]).toContain(marker)
   }
+  expect(sections.thoughts).not.toContain('Actor 35')
   expect(loaded.state.maps.local.tiles[0].id).toBe('pier')
   expect(loaded.state.maps.region.tiles[0].id).toBe('bank')
   expect(loaded.state.maps.world.tiles[0].id).toBe('delta')
@@ -739,7 +762,8 @@ test('the first swipe after Rebuild recovers a pre-turn checkpoint once and neve
   expect(latest.previousTurn.state.analyzedMessageId).toBe('a1')
   expect(h.notices.at(-1)?.internalState.sections.inv).toContain('Silver')
   expect(h.notices.at(-1)?.internalState.sections.inv).not.toContain('Ruby')
-  expect(h.notices.at(-1)?.internalState.sections.world).toContain('<ct>29</ct>')
+  // The recovery model's suggested 28 cannot renumber the second visible reply.
+  expect(h.notices.at(-1)?.internalState.sections.world).toContain('<ct>2</ct>')
   expect(h.writes.filter(path => path === jsonKey)).toEqual([jsonKey])
   const backupPath = h.writes.find(path => path.startsWith('lumi-atlas-v2/swipe-backups/'))
   expect(backupPath).toBeDefined()
@@ -1225,6 +1249,26 @@ test('Rebuild falls back to unseen activated entries from a partly unreadable bo
   expect(h.requests[0].messages[1].content).not.toContain('Duplicate lookup')
 })
 
+test('old saved offscreen interviews are excluded from the UI and next turn', async () => {
+  const save = legacy()
+  save.state = {...save.state, maps:applyAnalyzeMap(save.state, {local:{tiles:[{id:'pier',name:'Pier',pins:[{id:'hero',name:'Kris Lyons',isPlayer:true}]}]}}).maps}
+  const sections = { ...save.internalState.sections,
+    onscreen:'<state:onscreen><ent_on><name>Ada</name></ent_on><ent_on><name>Kris Lyons</name></ent_on></state:onscreen>',
+    thoughts:'<state:thoughts><ent_think><name>Ada</name><tQ1>Stay</tQ1></ent_think><ent_think><name>Ben</name><tQ1>Private old answer</tQ1></ent_think><ent_think><name>Kris Lyons</name><tQ1>Player secret</tQ1></ent_think></state:thoughts>' }
+  const h = await harness([...old], {[legacyKey]:{...save,internalState:{sections}}})
+  const current = await h.init()
+  expect(current.internalState.sections.thoughts).toContain('Stay')
+  expect(current.internalState.sections.thoughts).not.toContain('Private old answer')
+  expect(current.internalState.sections.thoughts).not.toContain('Player secret')
+  const rp = JSON.stringify(await h.rp())
+  expect(rp).toContain('Stay')
+  expect(rp).not.toContain('Private old answer')
+  expect(h.files.get(legacyKey).internalState.sections.thoughts).toContain('Private old answer')
+  h.rows.push(msg('u2','user','Wait.'),msg('a2','assistant','A bell rings.'))
+  expect((await h.run('auto')).status).toBe('ready')
+  expect(h.requests[0].messages[1].content).not.toContain('Private old answer')
+})
+
 test('an unseen lorebook cast member survives Rebuild and progresses in Analyze', async()=>{
   const h = await harness([...old], {})
   const host = (globalThis as Bag).spindle
@@ -1240,7 +1284,8 @@ test('an unseen lorebook cast member survives Rebuild and progresses in Analyze'
   }
   h.result.next = {statePatch:{
     offscreen_agendas:{records:[{name,fields:{loc:'North Pier',agenda:'Waiting for the tide',goal:'Open the ferry route'}}]},
-    thoughts:{records:[{name,fields:thoughts}]},
+    thoughts:{records:[{name,fields:thoughts},{name:'Ada',fields:thoughts},{name:'Kris Lyons',fields:{tQ1:'Player secret'}}]},
+    onscreen:{records:[{name:'Ada',fields:{move:'Wait'}},{name:'Kris Lyons',fields:{move:'Stay'}}]},
   },mapPatch:{}}
   expect((await h.run('rebuild')).status).toBe('ready')
   const rebuild = h.requests[0].messages[1].content as string
@@ -1252,7 +1297,7 @@ test('an unseen lorebook cast member survives Rebuild and progresses in Analyze'
   expect(reads).toEqual([0,28])
 
   h.rows.push(msg('u2','user','I eat breakfast.'),msg('a2','assistant','Two hours pass. The tide comes in.'))
-  h.result.next = {statePatch:{offscreen_agendas:{[name]:{agenda:'Preparing for departure'}},thoughts:{[name]:{tQ2:'Relieved the tide is in.'}}},mapPatch:{}}
+  h.result.next = {statePatch:{offscreen_agendas:{[name]:{agenda:'Preparing for departure'}},thoughts:{[name]:{tQ2:'Relieved the tide is in.'},'Kris Lyons':{tQ1:'Player secret'}}},mapPatch:{}}
   const next = await h.run('auto')
   expect(next.status).toBe('ready')
   expect(reads).toEqual([0,28])
@@ -1260,7 +1305,7 @@ test('an unseen lorebook cast member survives Rebuild and progresses in Analyze'
   const request = h.requests[1].messages
   const data = JSON.parse(request[1].content)
   expect(data.atlas.state.offscreen_agendas[name].agenda).toBe('Waiting for the tide')
-  expect(data.atlas.state.thoughts[name]).toEqual(thoughts)
+  expect(data.atlas.state.thoughts).toEqual({Ada:thoughts})
   expect(data.turn.map((m:Bag)=>m.content).join(' ')).not.toContain(name)
   expect(request[0].content).toContain('Review the entire saved cast')
   for (const prompt of [rebuild, request[0].content]) {
@@ -1271,9 +1316,11 @@ test('an unseen lorebook cast member survives Rebuild and progresses in Analyze'
     expect(prompt).toContain('If you could speak your mind right now, what would you actually say?')
   }
   expect(next.internalState.sections.offscreen_agendas).toContain('<agenda>Preparing for departure</agenda>')
-  for (const [key,value] of Object.entries({...thoughts,tQ2:'Relieved the tide is in.'})) {
+  for (const [key,value] of Object.entries(thoughts)) {
     expect(next.internalState.sections.thoughts).toContain(`<${key}>${value}</${key}>`)
   }
+  expect(next.internalState.sections.thoughts).not.toContain('Player secret')
+  expect(next.internalState.sections.thoughts).not.toContain(name)
   const resumed = await harness(h.rows,Object.fromEntries(h.files))
   expect((await resumed.init()).internalState.sections.thoughts).toBe(next.internalState.sections.thoughts)
 })

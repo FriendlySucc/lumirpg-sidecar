@@ -35,7 +35,7 @@ export function buildRebuildPrompt(
     return Boolean(inner && inner !== '∅' && inner !== 'Ø')
   }).length
   const stateInitNote = populatedSections <= 2
-    ? 'INITIALIZATION PASS: Most state sections are empty. Seed EVERY section supported by story and backstory, including offscreen_agendas and thoughts for the wider branch cast.\n'
+    ? 'INITIALIZATION PASS: Most state sections are empty. Seed EVERY section supported by story and backstory, including offscreen_agendas for the wider branch cast and thoughts only for onscreen NPCs.\n'
     : ''
   const cleanBg = typeof backgroundContext === 'string' && backgroundContext.trim() ? backgroundContext.trim() : null
   const bgSection = cleanBg
