@@ -354,6 +354,167 @@ test('large Rebuild reloads over 75,000 characters from three calls with the ful
   expect(loaded.state.chartedZones[0].id).toBe('north-dock')
 })
 
+test('Analyze ingests a revealed Ledger and saves each new total instead of applying transactions again', async()=>{
+  const rows = [...old, msg('a2','assistant',`The gate opens. ${revealedLedger}`)]
+  const h = await harness(rows)
+  const first = await h.run('auto')
+  expect(first.status).toBe('ready')
+  expect(first.internalState.ledger).toBe(revealedLedger)
+  expect(h.files.get(jsonKey).previousTurn.internalState.ledger).toBeUndefined()
+  expect(h.requests).toHaveLength(1)
+  const prompt = await h.rp()
+  expect(prompt.breakdown.map((entry:Bag)=>entry.name)).toContain('LumiAtlas committed Ledger context')
+  expect(prompt.breakdown.map((entry:Bag)=>entry.name)).toContain('LumiAtlas stored state context')
+  const text = JSON.stringify(prompt.messages)
+  expect(text).toContain('12/50')
+  expect(text).toContain('&lt;ct&gt;29&lt;/ct&gt;')
+  expect(text).not.toContain('+2 EXP already applied')
+  const updatedLedger = revealedLedger.replace('12/50','15/50').replace('+2 EXP','+3 EXP')
+  rows.push(msg('a3','assistant',`The test ends. ${updatedLedger}`))
+  expect((await h.run('auto')).internalState.ledger).toBe(updatedLedger)
+  expect(h.requests).toHaveLength(2)
+  const resumed = await harness(rows,Object.fromEntries(h.files))
+  const resumedText = JSON.stringify((await resumed.rp()).messages)
+  expect(resumedText).toContain('15/50')
+  expect(resumedText).not.toContain('12/50')
+  rows.push(msg('a4','assistant','The gate closes.'))
+  expect((await resumed.run('auto')).internalState.ledger).toBe(updatedLedger)
+  expect(resumed.requests).toHaveLength(1)
+})
+
+test('same-reply Analyze backfills a missed reveal without a model, configuration, or turn change', async()=>{
+  const rows = [old[0],{...old[1],content:`${old[1].content} ${revealedLedger}`}]
+  const saved = legacy()
+  saved.sourceRevision.content = rows[1].content
+  const h = await harness(rows,{[legacyKey]:saved})
+  ;(globalThis as Bag).spindle.connections.list = async () => []
+  const fixed = await h.run()
+  expect(fixed.status).toBe('ready')
+  expect(fixed.internalState.ledger).toBe(revealedLedger)
+  expect(fixed.internalState.sections).toEqual(saved.internalState.sections)
+  expect(fixed.state).toEqual(saved.state)
+  expect(h.files.get(jsonKey).sourceRevision).toEqual(saved.sourceRevision)
+  expect(h.files.get(jsonKey).internalState.ledger).toBe(revealedLedger)
+  expect(h.files.get(legacyKey)).toEqual(saved)
+  expect(h.requests).toHaveLength(0)
+  expect((await h.run()).internalState.ledger).toBe(revealedLedger)
+  expect(h.writes.filter(path=>path===jsonKey)).toHaveLength(1)
+})
+
+test('same-reply Analyze finds a missed reveal even outside the ordinary message window', async()=>{
+  const rows = [...old, msg('reveal','assistant',`First reveal. ${revealedLedger}`), ...longRows()]
+  const saved = legacy()
+  const last = rows.at(-1)!
+  saved.state.analyzedMessageId = last.id
+  saved.sourceRevision = {...saved.sourceRevision,id:last.id,content:last.content}
+  const h = await harness(rows,{[legacyKey]:saved})
+  const status = await h.run()
+  expect(status.internalState.ledger).toBe(revealedLedger)
+  expect(h.requests).toHaveLength(0)
+})
+
+test('a Ledger update pending at publication cannot save rewards from a replaced swipe', async()=>{
+  const rows = [...old,msg('a2','assistant',`Open the gate. ${revealedLedger}`)]
+  const h = await harness(rows)
+  h.result.duringSave = key => {
+    if (key !== jsonKey) return
+    h.result.duringSave = undefined
+    rows[2] = {...rows[2],swipe_id:1,content:'The gate stays closed.'}
+  }
+  await h.send({type:'analyze',mode:'update',chatId:chat})
+  await h.until(()=>h.notices.some(n=>n.status==='idle' && /changed while saving/.test(n.message)))
+  expect(h.files.has(jsonKey)).toBe(false)
+  expect(h.files.has(commitKey)).toBe(false)
+  expect(h.notices.some(n=>n.status==='ready')).toBe(false)
+  expect((await h.run()).internalState.ledger).toBeUndefined()
+  expect(h.requests).toHaveLength(2)
+})
+
+test('a later append during Ledger publication does not invalidate the completed source', async()=>{
+  const rows = [...longRows(),...old,msg('a2','assistant',`Open the gate. ${revealedLedger}`)]
+  const h = await harness(rows)
+  h.result.duringSave = key => {
+    if (key !== jsonKey) return
+    h.result.duringSave = undefined
+    rows.push(msg('u3','user','I look at the water.'))
+  }
+  const {status,internalState} = await h.run()
+  expect(status).toBe('ready')
+  expect(internalState.ledger).toBe(revealedLedger)
+  expect(h.files.get(jsonKey).sourceRevision.id).toBe('a2')
+  expect(h.requests).toHaveLength(1)
+})
+
+test.each(['unchanged Ledger','no Ledger'])('Analyze rolls back a reply replaced during publication with %s', async(kind)=>{
+  const active = kind === 'unchanged Ledger' ? revealedLedger : ''
+  const rows = [...old,msg('a2','assistant',`Open the gate. ${active}`)]
+  const h = await harness(rows)
+  expect((await h.run()).status).toBe('ready')
+  const before = structuredClone(h.files.get(jsonKey))
+  const next = msg('a3','assistant',`Continue along the pier. ${active}`)
+  rows.push(next)
+  const earned = active ? active.replace('12/50','17/50') : ''
+  h.result.duringSave = key => {
+    if (key !== jsonKey) return
+    h.result.duringSave = undefined
+    rows[3] = {...next,swipe_id:1,content:`Take the path above the pier. ${earned}`}
+  }
+  const from = h.notices.length
+  await h.send({type:'analyze',mode:'update',chatId:chat})
+  await h.until(()=>h.notices.slice(from).some(n=>['ready','error','stale'].includes(n.status) || n.status==='idle' && /changed while saving/.test(n.message)))
+  expect(h.notices.at(-1)).toMatchObject({status:'idle',message:expect.stringContaining('changed while saving')})
+  expect(h.files.get(jsonKey)).toEqual(before)
+  expect(h.files.has(commitKey)).toBe(false)
+  const resumed = await harness(rows,Object.fromEntries(h.files))
+  expect((await resumed.init()).state.analyzedMessageId).toBe('a2')
+  const retry = await resumed.run()
+  expect(retry.status).toBe('ready')
+  expect(retry.internalState.ledger).toBe(earned || undefined)
+  expect(resumed.files.get(jsonKey).sourceRevision.swipe_id).toBe(1)
+  expect(h.requests).toHaveLength(2)
+  expect(resumed.requests).toHaveLength(1)
+})
+
+test('latest swipe replaces Ledger totals or restores the pre-reply Ledger, without another audit', async()=>{
+  const rows = [...old,msg('a2','assistant',`Open the gate. ${revealedLedger}`)]
+  const h = await harness(rows)
+  expect((await h.run()).internalState.ledger).toBe(revealedLedger)
+  const earned = revealedLedger.replace('12/50','17/50')
+  rows.push(msg('a3','assistant',`Clear the trial. ${earned}`))
+  expect((await h.run()).internalState.ledger).toBe(earned)
+  const regenerated = JSON.stringify(await h.rp({generationType:'regenerate',excludeMessageId:'a3'}))
+  expect(regenerated).toContain('12/50')
+  expect(regenerated).not.toContain('17/50')
+  rows[3] = {...rows[3], swipe_id:1, content:'Leave the trial for tomorrow.'}
+  expect(JSON.stringify(await h.rp())).not.toContain('17/50')
+  expect((await h.run()).internalState.ledger).toBe(revealedLedger)
+  expect(h.requests).toHaveLength(3)
+})
+
+test('swiping away the awakening does not reveal the Ledger on the new ending', async()=>{
+  const rows = [...old,msg('a2','assistant',`Open the gate. ${revealedLedger}`)]
+  const h = await harness(rows)
+  expect((await h.run()).internalState.ledger).toBe(revealedLedger)
+  rows[2] = {...rows[2],swipe_id:1,content:'Leave the gate closed.'}
+  const revised = await h.run()
+  expect(revised.status).toBe('ready')
+  expect(revised.internalState.ledger).toBeUndefined()
+  const resumed = await harness(rows,Object.fromEntries(h.files))
+  expect((await resumed.init()).internalState.ledger).toBeUndefined()
+  expect(JSON.stringify(await resumed.rp())).not.toContain('LumiAtlas committed Ledger context')
+})
+
+test.each(['dormant','malformed'])('Analyze does not continue to show an old reveal over a newer %s reply', async(kind)=>{
+  const rows = [...old,msg('a2','assistant',`Open the gate. ${revealedLedger}`)]
+  const h = await harness(rows)
+  expect((await h.run()).internalState.ledger).toBe(revealedLedger)
+  const next = kind==='dormant' ? revealedLedger.replace('REVEALED','DORMANT') : revealedLedger.replace('</details>','')
+  rows.push(msg('a3','assistant',`Next. ${next}`))
+  expect((await h.run()).internalState.ledger).toBe(kind==='dormant' ? next : undefined)
+  expect(JSON.stringify(await h.rp())).not.toContain('12/50')
+  expect(h.requests).toHaveLength(2)
+})
+
 test.each([
   ['absent',''],
   ['dormant',revealedLedger.replace('REVEALED','DORMANT')],

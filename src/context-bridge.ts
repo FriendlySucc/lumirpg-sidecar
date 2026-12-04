@@ -1,4 +1,5 @@
 import { renderStateForPrompt, type InternalState } from './internal-state.js'
+import { ledgerModuleDisabled, renderLedgerForPrompt, visibleLedgerAgrees } from './ledger-projection.js'
 import { offloadPrompt } from './prompt-offload.js'
 import type { AtlasState, MapLayer, Road, Scale, Tile } from './types.js'
 import type { InterceptorResultDTO, LlmMessageDTO } from 'lumiverse-spindle-types'
@@ -122,11 +123,15 @@ export function prepareSimulationInterceptorResult(
   state: InternalState,
   map?: AtlasState,
 ): { output: LlmMessageDTO[] | InterceptorResultDTO; compatible: boolean; reason: string } {
-  const snapshot = renderStateForPrompt(state)
-  if (!snapshot) return { output: messages, compatible: false, reason: 'no-state' }
-  const result = offloadPrompt(messages, snapshot)
+  const { ledger, ...stateOnly } = state
+  const snapshot = renderStateForPrompt(stateOnly)
+  const ledgerContext = !map?.stale && ledger && !ledgerModuleDisabled(messages) && visibleLedgerAgrees(messages, ledger, map?.analyzedMessageId)
+    ? renderLedgerForPrompt(ledger) : ''
+  // A validated empty envelope is not a state replacement for Ledger-only RP.
+  const stateContext = ledgerContext && !Object.keys(stateOnly.sections).length ? undefined : snapshot
+  const result = offloadPrompt(messages, stateContext, ledgerContext)
   if (!result.compatible) return { output: messages, compatible: false, reason: result.reason }
-  const mapContext = renderMapForPrompt(map)
+  const mapContext = stateContext ? renderMapForPrompt(map) : ''
   if (mapContext) {
     result.breakdown.push({ messageIndex: result.messages.length, name: 'LumiAtlas committed map context' })
     result.messages.push({ role: 'system', content: mapContext })

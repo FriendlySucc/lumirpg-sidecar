@@ -559,6 +559,16 @@ function promptMessages(sources: readonly StoryRevision[], clean = true): Prompt
   })
 }
 
+/** Use the RP-owned snapshot verbatim: its totals already include this reply's transactions. */
+function updateLedgerFromReplies(state: InternalState, sources: readonly StoryRevision[]): InternalState {
+  const ledger = branchLedger(sources)
+  if (ledger === undefined || ledger === state.ledger) return state
+  if (ledger !== null) return {...state, ledger}
+  if (state.ledger === undefined) return state
+  const {ledger: _invalid, ...withoutLedger} = state
+  return withoutLedger
+}
+
 function recordedTurn(state?: InternalState): string | undefined {
   const xml = state?.sections.world
   if (!xml) return undefined
@@ -922,12 +932,6 @@ async function runAnalysis(
   let heavy = mode === 'rebuild'
 
   try {
-    if (!spindle.permissions.has('generation')) {
-      if (trigger === 'manual') {
-        emitStatus(rt.userId, rt.chatId, 'error', 'Grant the "generation" permission in Extensions to analyze maps.', fallbackState, undefined, origin)
-      }
-      return
-    }
     if (!spindle.permissions.has('chats')) {
       if (trigger === 'manual') {
         emitStatus(rt.userId, rt.chatId, 'error', 'Grant the "chats" permission in Extensions to access chats.', fallbackState, undefined, origin)
@@ -959,19 +963,6 @@ async function runAnalysis(
 
     // Empty sections alone do not make a saved chat uninitialized.
     heavy = heavy || !record.internalState || !record.state.analyzedMessageId
-    const connectionId = heavy ? userConfig.rebuildConnectionId ?? userConfig.connectionId : userConfig.connectionId
-    if (!connectionId) {
-      emitStatus(rt.userId, rt.chatId, 'error', heavy ? 'Pick a Rebuild or Update connection in Settings first.' : 'Pick an Update connection in Settings first.', record.state, effectiveConfig, origin, record.archives, record.internalState)
-      return
-    }
-
-    const connections = await listConnections(rt.userId)
-    const chosen = connections.find((c) => c.id === connectionId)
-    if (!chosen) {
-      emitStatus(rt.userId, rt.chatId, 'error', `Selected ${heavy && userConfig.rebuildConnectionId ? 'Rebuild' : 'Update'} connection is unavailable. Pick another in Settings.`, record.state, effectiveConfig, origin, record.archives, record.internalState)
-      return
-    }
-
     const chatMeta = await spindle.chats.get(rt.chatId, rt.userId)
     if (!chatMeta) throw new Error('Chat is unavailable for this user.')
     if ((!expected && rt.generation) || myEpoch !== rt.epoch) {
@@ -1023,9 +1014,52 @@ async function runAnalysis(
       throw new Error('Analyze the latest reply or Rebuild before requesting an Atlas edit.')
     }
     if (!editing && !heavy && record.sourceRevision && sameSourceRevision(record.sourceRevision, latestSource)) {
-      if (trigger === 'manual' || expected?.source) emitStatus(rt.userId, rt.chatId, 'ready', 'This reply has already been analyzed; no model call needed.', record.state, effectiveConfig, origin, record.archives, record.internalState)
+      let note = 'This reply has already been analyzed; no model call needed.'
+      let internalState = record.internalState
+      if (trigger === 'manual' && internalState) {
+        // An older build may have missed an awakening before the recent tail.
+        // Only this explicit repair reads back further; regular turns stay bounded.
+        let ledgerSources = sources
+        if (!fullRead && history.tailMayBePartial && branchLedger(sources) === undefined) {
+          const entire = await readRecentMessages(rt.chatId,true)
+          if (myEpoch !== rt.epoch || rt.generation || !entire.latestSource || !sameSourceRevision(latestSource,entire.latestSource)) return
+          ledgerSources = entire.sources
+          fullRead = true
+        }
+        const synced = updateLedgerFromReplies(internalState, ledgerSources)
+        if (synced !== internalState) {
+          const before = await readDiskChat(chatRecordPath(rt.chatId),rt.userId)
+          const verify = async () => {
+            const latest = await readRecentMessages(rt.chatId,fullRead)
+            return myEpoch === rt.epoch && !rt.generation && sameStoryInput(ledgerSources,latest.sources)
+          }
+          if (!await commitReconstruction(rt,{...record,internalState:synced},before,verify)) {
+            emitStatus(rt.userId, rt.chatId, 'idle', 'The chat changed during Ledger sync. No changes saved; Analyze the selected reply to retry.', fallbackState, effectiveConfig, origin)
+            return
+          }
+          internalState = synced
+          note = 'Ledger synced from this chat; no model call needed.'
+        }
+      }
+      if (trigger === 'manual' || expected?.source) emitStatus(rt.userId, rt.chatId, 'ready', note, record.state, effectiveConfig, origin, record.archives, internalState)
       return
     }
+    if (!spindle.permissions.has('generation')) {
+      if (trigger === 'manual') emitStatus(rt.userId, rt.chatId, 'error', 'Grant the "generation" permission in Extensions to analyze maps.', fallbackState, undefined, origin)
+      return
+    }
+    const connectionId = heavy ? userConfig.rebuildConnectionId ?? userConfig.connectionId : userConfig.connectionId
+    if (!connectionId) {
+      emitStatus(rt.userId, rt.chatId, 'error', heavy ? 'Pick a Rebuild or Update connection in Settings first.' : 'Pick an Update connection in Settings first.', record.state, effectiveConfig, origin, record.archives, record.internalState)
+      return
+    }
+    const connections = await listConnections(rt.userId)
+    const chosen = connections.find((c) => c.id === connectionId)
+    if (!chosen) {
+      emitStatus(rt.userId, rt.chatId, 'error', `Selected ${heavy && userConfig.rebuildConnectionId ? 'Rebuild' : 'Update'} connection is unavailable. Pick another in Settings.`, record.state, effectiveConfig, origin, record.archives, record.internalState)
+      return
+    }
+    if ((!expected && rt.generation) || myEpoch !== rt.epoch) return
     const start = heavy ? 0 : turnStart(sources)
     if (!editing && !heavy && !replacement && !needsSwipeRecovery) {
       const prior = sources[start - 1]
@@ -1055,6 +1089,10 @@ async function runAnalysis(
     if (myEpoch !== rt.epoch || (!expected && rt.generation)) return
     const name = background?.personaName || latestPlayerName(sources) || playerPinName(baseMap)
     seedState = onscreenThoughts(seedState, name)
+    if (!editing && !heavy && !recoverySource) {
+      seedState = updateLedgerFromReplies(seedState, sources.slice(0,start))
+      if (replacement && seedState.ledger !== replacement.internalState.ledger) replacement = {...replacement,internalState:seedState}
+    }
     if (repairCounter && !recoverySource && recordedTurn(seedState) === undefined) {
       seedState = applyAnalyzeState(seedState,{world:{ct:branchTurn(sources.slice(0,start),record)}})
     }
@@ -1179,11 +1217,7 @@ async function runAnalysis(
       const path = rebuildDraftPath(rt.chatId, prefix)
       // Rebuild starts from the selected branch, not the last Atlas save. A
       // later state-only envelope does not cancel an independently emitted Ledger.
-      const ledger = branchLedger(source)
-      if (ledger !== undefined) {
-        const {ledger: _old, ...state} = seed.state
-        seed = {...seed, state:ledger === null ? state : {...state,ledger}}
-      }
+      seed = {...seed,state:updateLedgerFromReplies(seed.state, source)}
       const ledgerStage = buildLedgerStage(seed.state.ledger)
       let calls = 0
       const revision = reconstructionProfile(profile,effectiveConfig.reasoningMode)
@@ -1304,8 +1338,12 @@ async function runAnalysis(
       const sameTurn = replacement && record.sourceRevision?.id === latestSource.id ? recordedTurn(record.internalState) : undefined
       nextInternalState = sameTurn !== undefined && recordedTurn(next.state) !== sameTurn
         ? applyAnalyzeState(next.state,{world:{ct:sameTurn}}) : next.state
+      if (!editing) {
+        const completed = recoverySource ?? sources
+        nextInternalState = updateLedgerFromReplies(nextInternalState, completed.slice(turnStart(completed)))
+      }
       patchedAtlas = next.map
-      noStoryChanges = next.noStoryChanges
+      noStoryChanges = next.noStoryChanges && nextInternalState.ledger === record.internalState?.ledger
       outputChars = content.length
     } else {
       const profile = await currentRebuildConnection(chosen.id)
@@ -1390,12 +1428,14 @@ async function runAnalysis(
       }
       if (controller.signal.aborted || myEpoch !== rt.epoch) return
     }
-    let rollback: {current: DiskChat | null} | undefined
+    const current = await readDiskChat(chatRecordPath(rt.chatId),rt.userId)
+    if (recovery && JSON.stringify(current) !== JSON.stringify(recovery.current)) {
+      throw new Error('Saved Atlas changed during recovery. Previous Atlas kept.')
+    }
     if (recoverySource) {
       // Recovery reconstructs rather than copies the old ending's state. Keep
       // the original on disk in case it held Atlas-only corrections.
       encodeStoredState(nextInternalState)
-      const current = await readDiskChat(chatRecordPath(rt.chatId), rt.userId)
       const original = current ?? await readDiskChat(`${STORAGE_ROOT}/chats/${rt.chatId}.json`, rt.userId)
       if (!original || !original.sourceRevision || !record.sourceRevision ||
           !sameSourceRevision(record.sourceRevision, original.sourceRevision) ||
@@ -1417,26 +1457,26 @@ async function runAnalysis(
         emitStatus(rt.userId, rt.chatId, 'idle', 'The chat changed during swipe recovery. Previous Atlas kept.', fallbackState, effectiveConfig, origin)
         return
       }
-      rollback = {current}
-    } else if (heavy) {
-      const current = await readDiskChat(chatRecordPath(rt.chatId),rt.userId)
-      if (recovery && JSON.stringify(current) !== JSON.stringify(recovery.current)) {
-        throw new Error('Saved Atlas changed during recovery. Previous Atlas kept.')
-      }
-      rollback = {current}
     }
     if (controller.signal.aborted || myEpoch !== rt.epoch) return
     try {
-      if (rollback) {
-        const matchSource = async () => {
-          const selection = await readRecentMessages(rt.chatId,true,latestSource.id)
-          return !activeController.signal.aborted && myEpoch === rt.epoch && sameStoryInput(recoverySource ?? sources,selection.sources)
-        }
-        if (!await commitReconstruction(rt,nextRecord,rollback.current,matchSource,usedDraft)) {
-          emitStatus(rt.userId, rt.chatId, 'idle', `The selected reply changed while saving. Previous Atlas kept; use ${recoverySource ? 'Analyze' : 'Rebuild'} to retry.`, fallbackState, effectiveConfig, origin)
-          return
-        }
-      } else await saveChatRecord(rt,nextRecord)
+      const matchSource = async () => {
+        const checked = recoverySource ?? sources
+        const through = editing ? undefined : latestSource.id
+        let selection = await readRecentMessages(rt.chatId,fullRead,through)
+        // A normal append can shift the host's tail without changing the
+        // completed reply. Restore the sampled window with an anchored read.
+        if (!editing && !fullRead && selection.sources.length < checked.length) selection = await readRecentMessages(rt.chatId,true,through)
+        const selected = fullRead || editing ? selection.sources : selection.sources.slice(-checked.length)
+        return !activeController.signal.aborted && myEpoch === rt.epoch && (!editing || !rt.generation) && sameStoryInput(checked,selected)
+      }
+      // Source freshness, not whether a field changed, governs publication.
+      if (!await commitReconstruction(rt,nextRecord,current,matchSource,usedDraft)) {
+        emitStatus(rt.userId, rt.chatId, 'idle', editing
+          ? 'The chat changed during the Atlas edit. No edit was saved.'
+          : `The selected reply changed while saving. Previous Atlas kept; use ${heavy ? 'Rebuild' : 'Analyze'} to retry.`, fallbackState, effectiveConfig, origin)
+        return
+      }
       rt.swipeRecovery = undefined
     } catch {
       rt.record = undefined
