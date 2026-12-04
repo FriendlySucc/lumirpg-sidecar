@@ -363,12 +363,292 @@ var CAST_THOUGHTS_RULES = `Thoughts are private in-character simulation answers,
 ${THOUGHT_QUESTIONS.map(([field, , question]) => `${field}: ${question}`).join(`
 `)}`;
 
+// src/internal-state.ts
+var STATE_SECTIONS = [
+  "world",
+  "onscreen",
+  "offscreen_agendas",
+  "locations",
+  "entityMem",
+  "entity_state",
+  "thoughts",
+  "dam",
+  "pair",
+  "reputation",
+  "tracks",
+  "arc",
+  "chekhov",
+  "leads",
+  "inv",
+  "story_notes",
+  "notebook",
+  "vent"
+];
+var XML_NAME = "[A-Za-z_][A-Za-z0-9_.:-]*";
+var VALID_SECTION = new Set(STATE_SECTIONS);
+function parseXml(xml) {
+  for (const character of xml) {
+    const code = character.codePointAt(0);
+    if (!(code === 9 || code === 10 || code === 13 || code >= 32 && code <= 55295 || code >= 57344 && code <= 65533 || code >= 65536 && code <= 1114111))
+      throw new Error("Invalid XML character");
+  }
+  const stack = [];
+  let root;
+  let pos = 0;
+  const checkText = (text) => {
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text) || text.includes("]]>"))
+      throw new Error("Invalid XML text");
+    if (/&(?!(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);)/.test(text))
+      throw new Error("Invalid XML entity");
+    for (const match of text.matchAll(/&#(x[0-9a-fA-F]+|[0-9]+);/g)) {
+      const code = match[1][0] === "x" ? parseInt(match[1].slice(1), 16) : parseInt(match[1], 10);
+      if (!(code === 9 || code === 10 || code === 13 || code >= 32 && code <= 55295 || code >= 57344 && code <= 65533 || code >= 65536 && code <= 1114111))
+        throw new Error("Invalid XML character");
+    }
+  };
+  while (pos < xml.length) {
+    if (xml[pos] !== "<") {
+      const next = xml.indexOf("<", pos);
+      const end = next < 0 ? xml.length : next;
+      const text = xml.slice(pos, end);
+      checkText(text);
+      if (!stack.length && text.trim())
+        throw new Error("Text outside XML root");
+      pos = end;
+      continue;
+    }
+    if (xml.startsWith("<!--", pos)) {
+      const end = xml.indexOf("-->", pos + 4);
+      if (end < 0 || xml.slice(pos + 4, end).includes("--") || !stack.length)
+        throw new Error("Invalid XML comment");
+      pos = end + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", pos)) {
+      const end = xml.indexOf("]]>", pos + 9);
+      if (end < 0 || !stack.length)
+        throw new Error("Invalid XML CDATA");
+      pos = end + 3;
+      continue;
+    }
+    if (xml.startsWith("<!", pos) || xml.startsWith("<?", pos))
+      throw new Error("Unsupported XML declaration");
+    let end = pos + 1;
+    let quote = "";
+    for (;end < xml.length; end++) {
+      const c = xml[end];
+      if (quote) {
+        if (c === quote)
+          quote = "";
+      } else if (c === '"' || c === "'")
+        quote = c;
+      else if (c === ">")
+        break;
+      else if (c === "<")
+        throw new Error("Invalid XML tag");
+    }
+    if (end === xml.length || quote)
+      throw new Error("Incomplete XML tag");
+    const token = xml.slice(pos, end + 1);
+    if (token.startsWith("</")) {
+      const closing = new RegExp(`^<\\/(${XML_NAME})\\s*>$`).exec(token);
+      const node = stack.pop();
+      if (!closing || !node || node.name !== closing[1])
+        throw new Error("Mismatched XML tag");
+      node.closeStart = pos;
+      node.end = end + 1;
+    } else {
+      const opening = new RegExp(`^<(${XML_NAME})([\\s\\S]*?)>$`).exec(token);
+      if (!opening)
+        throw new Error("Invalid XML tag");
+      let attrs = opening[2];
+      const selfClosing = attrs.endsWith("/");
+      if (selfClosing)
+        attrs = attrs.slice(0, -1);
+      const attrPattern = new RegExp(`^\\s+(${XML_NAME})\\s*=\\s*("[^"]*"|'[^']*')`);
+      const seen = new Set;
+      while (attrs.trim()) {
+        const attr = attrPattern.exec(attrs);
+        if (!attr || seen.has(attr[1]))
+          throw new Error("Invalid XML attribute");
+        seen.add(attr[1]);
+        if (attr[2].includes("<"))
+          throw new Error("Invalid XML attribute");
+        checkText(attr[2].slice(1, -1));
+        attrs = attrs.slice(attr[0].length);
+      }
+      const node = { name: opening[1], start: pos, openEnd: end + 1, closeStart: end + 1, end: end + 1, selfClosing, children: [] };
+      if (stack.length)
+        stack[stack.length - 1].children.push(node);
+      else if (root)
+        throw new Error("Multiple XML roots");
+      else
+        root = node;
+      if (!selfClosing)
+        stack.push(node);
+    }
+    pos = end + 1;
+  }
+  if (!root || stack.length)
+    throw new Error("Incomplete XML");
+  return root;
+}
+var SCALAR_FIELDS = {
+  world: ["ct", "loc", "time", "date", "weather", "room", "user_pos", "entries", "obstacles", "audio", "pacing"],
+  inv: ["inv", "titles", "status"],
+  story_notes: ["threads", "seeds", "motives", "horizon", "GremlinNote", "heckle"],
+  vent: ["vent"]
+};
+var RECORDS = {
+  onscreen: { tag: "ent_on", identity: "name", fields: ["parrott", "residualMood", "tfdy", "salience", "agenda", "why", "end", "move"] },
+  offscreen_agendas: { tag: "ent_off", identity: "name", fields: ["loc", "agenda", "why", "goal", "end", "mood", "tfdy", "salience"] },
+  entity_state: { tag: "ent_col", identity: "name", fields: ["fontColor", "look", "voice", "persona", "private"] },
+  entityMem: { tag: "ent_mem", identity: "name", fields: [] },
+  thoughts: { tag: "ent_think", identity: "name", fields: ["tQ1", "tQ2", "tQ3", "tQ4", "tQ5"] },
+  dam: { tag: "ent_dam", identity: "pair", fields: ["sluice", "filters", "misc", "intent"] },
+  pair: { tag: "pair", identity: "names", fields: ["mode", "dam", "matrix", "wall"] }
+};
+function decodeText(text) {
+  return text.replace(/&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);/g, (entity) => {
+    const standard = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&apos;": "'" };
+    if (Object.hasOwn(standard, entity))
+      return standard[entity];
+    return String.fromCodePoint(entity[2] === "x" ? parseInt(entity.slice(3, -1), 16) : parseInt(entity.slice(2, -1), 10));
+  });
+}
+var TEXT_SELECTOR_TAGS = new Set(["#text", "text()", "."]);
+var SECTION_CONTAINERS = {
+  leads: ["active_leads", "usable", "resolved_leads"],
+  chekhov: ["chamber", "locked", "fired"]
+};
+var SECTION_SCALAR_CHILDREN = {
+  arc: ["info", "timeline", "ki", "sho", "ten", "ketsu"],
+  tracks: ["main"]
+};
+function sectionRoot(section, name) {
+  const root = parseXml(section);
+  if (root.name !== `state:${name}` || root.start !== 0 || root.end !== section.length)
+    throw new Error(`Invalid ${name} section`);
+  return root;
+}
+
 // src/inventory-contract.ts
 var ITEM_FIELDS = ["name", "category", "quantity", "placement", "place", "parent", "condition", "note"];
 var ITEM_CATEGORIES = ["gear", "consumable", "tool", "document", "material", "container", "other"];
 var ITEM_PLACEMENTS = ["carried", "equipped", "stashed"];
 var INVENTORY_FORMAT = `Inventory (statePatch.inv): {"items":{"satchel":{"name":"Canvas satchel","category":"container","placement":"carried"},"tonic":{"name":"Bitter tonic","category":"consumable","quantity":"3","parent":"satchel"}},"wallet":{"Crowns":"40"}}. Item keys are stable local IDs: lowercase ASCII letters, digits and hyphens (1–64 characters, start with a letter). Existing items patch only changed fields; a new item needs name. Item fields: ${ITEM_FIELDS.join(", ")}. category: ${ITEM_CATEGORIES.join(" / ")}. placement: ${ITEM_PLACEMENTS.join(" / ")}; omit if unknown. place is an exact slot or stash label if known. parent is an existing or same-patch container ID; send "" to unpack. Nested items inherit the container's placement; omit their own placement and place (send "" to clear them when packing). Clear any optional field with "". quantity is a positive whole number as a string; leave it unset if exact count is unknown. Remove a confirmed spent/lost/transferred item with null under its exact item ID; move or remove its contents explicitly in the same patch. Wallet values are exact nonnegative decimal strings by currency name, no symbols or separators; zero is a valid balance. Reuse the exact saved currency name. Omit unknown balances; never invent one to calculate a price. Only remove a wallet entry with null to correct invalidated information. Do not edit titles or status unless supported.
 During reconstruction, reconcile acquisitions, losses, spend, equipment and stash changes chronologically; record only current possessions/balances. During updates leave unaffected items and balances untouched. A plan, temporary handling, item mention, or offered price is not an inventory change. Do not invent capacity, condition, rarity, slots, amounts, or auto-equip. The legacyInventory array is read-only reference from older markup. Do not echo it in a patch or duplicate its entries; use Rebuild for a full conversion from the transcript. If converting a confirmed entry from the editable legacy inv.inv string, remove just that entry from the string in the same patch and preserve every unrelated entry (use "None" only if no entries remain).`;
+
+// src/offscreen-agenda.ts
+var OFFSCREEN_FORMAT = `For each active offscreen_agendas row, loc is their concrete CURRENT place in this GM simulation. If they plausibly stayed at their usual or last observed place, write "Simulated: <place>", not "Last known" or "Unknown". agenda and why are plain strings with one action and its specific motive per corresponding line. Use multiple lines for multiple steps. goal/end do not replace why. Backfill missing fields; do not invent filler. Only for established inactive, dead or missing actors, end may instead read "Dead: <story evidence>", "Missing: <story evidence>" or "Inactive: <story evidence>". Mere absence is not evidence. Legacy off-screen notes are read-only reference, not roster rows. Never echo, replace or append prose outside named fields.`;
+var filler = /^(?:(?:location|whereabouts|activity|motive|reason|agenda)\s+(?:is\s+)?)?(?:unknown|unspecified|unavailable|unconfirmed|unclear|not (?:yet )?(?:known|established|specified|applicable|provided|recorded|available|sure|revealed)|no evidence|no information|unlocated|unresolved|standard routine|usual routine|somewhere else|in the background|n[/.]?a|none|nil|null|tbd|tba|to be determined|off[- ]?screen|elsewhere|somewhere|undisclosed|unchanged|no change|waiting|working|busy|idle|routine|daily routine|personal reasons?|pursuing (?:their |own )?goals?)$/i;
+function meaningful(raw) {
+  const prefix = /^(?:(?:now|next|then|step \d+|simulated|confirmed|last[ -]known|usual|location|whereabouts|activity|agenda|why|motive|reason)\s*:\s*|[-*•]\s+|\d+[.)]\s+)+/i;
+  const clean = (text) => text.trim().replace(prefix, "").replace(/[\s.!?]+$/, "");
+  let text = clean(raw.replace(/\u2800/g, " "));
+  for (;; ) {
+    const close = text.at(-1), open = close === ")" ? "(" : close === "]" ? "[" : undefined;
+    if (!open)
+      break;
+    let depth = 1, start = text.length - 2;
+    for (;start >= 0; start--) {
+      if (text[start] === close)
+        depth++;
+      if (text[start] === open && --depth === 0)
+        break;
+    }
+    if (start < 0)
+      break;
+    text = clean(start === 0 ? text.slice(1, -1) : text.slice(0, start));
+  }
+  return /[\p{L}\p{N}]/u.test(text) && !filler.test(text) && !/^[Øø]$|^(?:unknown|not known|not revealed) to (?:the )?(?:player|protagonist|viewpoint)(?:\b|$)/i.test(text);
+}
+var historicalOnly = /^(?:(?:last[\s_-]+(?:known|seen|confirmed)(?:\s+(?:location|whereabouts))?|usual(?:\s+(?:location|whereabouts))?)\s*(?:[:=–—(\[-]|$)|(?:last[\s_-]+(?:known|seen|confirmed)|usually)\s+(?:at|in|near)\b)/i;
+function agendaLines(value) {
+  return typeof value === "string" && value.trim() ? value.trim().split(/\r\n?|\n|[ \t]+•[ \t]*/).map((line) => line.trim().replace(/^(?:[-*]\s+|•\s*)/, "")) : [];
+}
+function missingAgendaFields(row) {
+  const exception = typeof row.end === "string" && /^(?:inactive|dead|missing):\s*(.+)$/i.exec(row.end.trim());
+  if (exception && meaningful(exception[1]) && /\S\s+\S/.test(exception[1]))
+    return [];
+  const currentPlace = agendaLines(row.loc)[0]?.replace(/^(?:simulated|confirmed)\s*:\s*/i, "") ?? "";
+  const missing = [];
+  const activities = agendaLines(row.agenda), motives = agendaLines(row.why);
+  if (!meaningful(currentPlace) || historicalOnly.test(currentPlace))
+    missing.push("loc (concrete place now)");
+  if (!activities.length || !activities.every(meaningful))
+    missing.push("agenda (current activities)");
+  if (!motives.length || !motives.every(meaningful) || motives.length !== activities.length)
+    missing.push("why (one motive per activity line)");
+  return missing;
+}
+
+// src/analyze-state.ts
+function textRuns(xml, node) {
+  const runs = [];
+  const inner = xml.slice(node.openEnd, node.closeStart);
+  for (const match of inner.matchAll(/<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|[^<]+/g)) {
+    if (match[0].startsWith("<!--"))
+      continue;
+    const cdata = match[1] !== undefined;
+    const start = node.openEnd + match.index + (cdata ? 9 : 0);
+    const raw = cdata ? match[1] : match[0];
+    runs.push({ start, end: start + raw.length, value: cdata ? raw : decodeText(raw), cdata });
+  }
+  return runs;
+}
+var NAMED = {
+  ...RECORDS,
+  reputation: { tag: "ent_rep", identity: "name", fields: ["score", "standing", "note", "buff"] }
+};
+var LOCATION_FIELDS = ["name", "map_id", "dim", "bbox", "anchor", "features", "adj", "grid", "occupants", "exits", "updated"];
+var LOCATION_LIST_FIELDS = new Set(["features", "adj", "occupants", "exits"]);
+var LOCATION_PATCH_FORMAT = `locations: use {"loc_rend":{"exact id":{"name":"North dock","features":["Ramp","Crane"]}}}; loc_load uses the same keyed format. loc_rend = rendered location; loc_load = loaded location. Use only these two keys for location type. Fields: ${LOCATION_FIELDS.join(" ")}. Use plain text; features, adj, occupants and exits also accept arrays of plain strings. Omit unknown fields and empty lists. Preserve exact IDs; no XML or ops needed for new location updates.`;
+var FIELDS = { ...SCALAR_FIELDS, ...SECTION_SCALAR_CHILDREN };
+function groups(names, tag) {
+  return Object.fromEntries(names.map((group) => [group, { group, tag }]));
+}
+var LISTS = {
+  tracks: { track: { tag: "track" }, history: { tag: "history" } },
+  notebook: { ent: { tag: "ent" }, note: { tag: "note" } },
+  leads: groups(SECTION_CONTAINERS.leads, "lead"),
+  chekhov: groups(SECTION_CONTAINERS.chekhov, "bullet")
+};
+var ANALYZE_STATE_FORMAT = `statePatch: sparse JSON; omit unchanged keys ({} = no edit). Write nonblank strings, no markup, selectors, container replacements or deletions except as specified for inventory. Omit world.ct (turn counter).
+Direct fields (read/write), e.g. {"world":{"user_pos":"By the bench"}}:
+${Object.entries(FIELDS).map(([name, fields]) => `${name}: ${fields.join(" ")}`).join(`
+`)}
+${INVENTORY_FORMAT}
+Named tables (read/write): exact identity key → changed fields, e.g. {"onscreen":{"Kris Lyons":{"residualMood":"shaken"}}}. New keys with fields add rows. Never trim/rename identities. dam keys A→B; pair keys A↔B.
+${Object.entries(NAMED).filter(([name]) => name !== "entityMem").map(([name, spec]) => `${name}: ${spec.fields.join(" ")}`).join(`
+`)}
+${LOCATION_PATCH_FORMAT}
+${OFFSCREEN_FORMAT}
+Roster move: destination only, e.g. {"offscreen_agendas":{"Kris Lyons":{"$from":"onscreen","loc":"Inn"}}}; reverse with "$from":"offscreen_agendas". Source must exist, destination absent; moves carry the row.
+entityMem: witness → string array; read all visible facts, write only new ones: {"entityMem":{"Ada":["Saw the ferry | T:dawn | V:sight | C:sure"]}}.
+The indexed lists below read as arrays. Write an object per indexed list: current 0-based index string → updated item, optional "append" → new items. Never send the array itself. Example: {"leads":{"active_leads":{"1":"Found Ada","append":["Check log"]}},"tracks":{"track":{"append":["Ferry | open"]}}}.
+${Object.entries(LISTS).map(([name, lists]) => `${name} lists: ${Object.keys(lists).join(" ")}`).join(`
+`)}
+Only present sections/fields are shown. Opaque legacy list slots are null (do not edit); other unmodeled content is retained privately.`;
+function directTextRuns(xml, node) {
+  let start = node.openEnd;
+  return [...node.children, { start: node.closeStart, end: node.closeStart }].map((child) => {
+    const text = textRuns(xml, { ...node, openEnd: start, closeStart: child.start }).map((run) => run.value).join("");
+    start = child.end;
+    return text;
+  });
+}
+function offscreenProse(text) {
+  return /^\s*[∅Ø—-]?\s*$/u.test(text.replace(/\u2800/g, " ")) ? "" : text.trim();
+}
+function projectOffscreenNotes(xml) {
+  if (!xml)
+    return { notes: [] };
+  const root = sectionRoot(xml, "offscreen_agendas");
+  const notes = directTextRuns(xml, root).map(offscreenProse).filter(Boolean);
+  const rowsXml = notes.length ? xml.slice(0, root.openEnd) + root.children.map((row) => xml.slice(row.start, row.end)).join("") + xml.slice(root.closeStart) : xml;
+  return { notes, rowsXml };
+}
 
 // src/inventory-panel.ts
 var GROUPS = [...ITEM_PLACEMENTS, "unknown"];
@@ -739,109 +1019,82 @@ function renderWorld(root, container) {
   container.append(hud);
   return true;
 }
-function renderOnScreen(root, container, expandedCards, onToggle) {
-  const entries = childrenByTag(root, "ent_on");
-  if (!entries.length) {
-    const t = normText(root.textContent);
-    if (isEmptyVal(t)) {
-      container.append(el2("p", "la-subtitle", "Nobody else on-screen right now."));
-      return true;
-    }
-    return false;
+var AGENDA_FIELDS = [
+  ["loc", "Current location"],
+  ["agenda", "Current activity / plans"],
+  ["move", "Move"],
+  ["why", "Why"],
+  ["goal", "Goal"],
+  ["end", "End condition / trigger"],
+  ["mood", "Mood"],
+  ["parrott", "Emotion"],
+  ["residualMood", "Residual mood"],
+  ["tfdy", "TFDY"],
+  ["salience", "Salience"]
+];
+function renderAgendaCards(sectionId, root, container, expandedCards, onToggle) {
+  const onScreen = sectionId === "onscreen";
+  const entries = childrenByTag(root, onScreen ? "ent_on" : "ent_off");
+  if (!entries.length && isEmptyVal(root.textContent ?? "")) {
+    if (!onScreen)
+      return false;
+    container.append(el2("p", "la-subtitle", "Nobody else on-screen right now."));
+    return true;
   }
-  for (const entry of entries) {
-    const name = childText(entry, "name") || "Character";
-    const sal = childText(entry, "salience").replace(/^sal:\s*/i, "");
-    const parrott = childText(entry, "parrott");
-    const residual = childText(entry, "residualMood");
-    const tfdy = childText(entry, "tfdy");
-    const agenda = childText(entry, "agenda");
-    const why = childText(entry, "why");
-    const end = childText(entry, "end");
-    const move = childText(entry, "move");
-    const card = makeCollapsibleCard({
-      cardId: `onscreen:${name}`,
-      icon: "\uD83D\uDC64",
-      title: name,
-      badge: sal ? `SAL ${sal}` : undefined,
-      accentColor: "#c084fc",
-      expandedCards,
-      onToggle
-    }, (body) => {
-      if (parrott || tfdy) {
-        const bar = el2("div", "la-meta-bar");
-        if (parrott)
-          bar.append(el2("span", "la-meta-chip", parrott));
-        if (tfdy)
-          bar.append(el2("span", "la-meta-chip la-meta-mono", tfdy));
-        body.append(bar);
-      }
-      if (residual)
-        body.append(el2("div", "la-card-subtext", residual));
-      for (const [k, v] of [
-        ["AGENDA", agenda],
-        ["WHY", why],
-        ["END", end],
-        ["MOVE", move]
-      ]) {
-        if (!v)
-          continue;
-        const row = el2("div", "la-card-detail");
-        row.append(el2("div", "la-card-detail-title", k), el2("div", "la-card-detail-text", v));
-        body.append(row);
-      }
-    });
-    container.append(card);
-  }
-  return true;
-}
-function renderOffScreen(root, container, expandedCards, onToggle) {
-  const entries = childrenByTag(root, "ent_off");
   if (!entries.length)
     return false;
-  for (const entry of entries) {
-    const name = childText(entry, "name") || "Character";
-    const loc = childText(entry, "loc");
-    const sal = childText(entry, "salience").replace(/^sal:\s*/i, "");
-    const mood = childText(entry, "mood").replace(/^Parrot(?:Mood|Emotion):\s*/i, "");
-    const tfdy = childText(entry, "tfdy");
-    const agenda = childText(entry, "agenda");
-    const why = childText(entry, "why");
-    const goal = childText(entry, "goal");
-    const end = childText(entry, "end");
-    const card = makeCollapsibleCard({
-      cardId: `offscreen_agendas:${name}`,
-      icon: "\uD83C\uDF19",
-      title: name,
-      badge: sal ? `SIG ${sal}` : undefined,
-      accentColor: "#c4973c",
+  container.append(el2("p", "la-subtitle", "GM simulation — these records are not necessarily player knowledge."));
+  for (const [index, entry] of entries.entries()) {
+    const name = childText(entry, "name");
+    container.append(makeCollapsibleCard({
+      cardId: name ? `${sectionId}:${name}` : `${sectionId}:unnamed:${index}`,
+      icon: onScreen ? "\uD83D\uDC64" : "\uD83C\uDF19",
+      title: name || "Unnamed character",
+      accentColor: onScreen ? "#c084fc" : "#c4973c",
       expandedCards,
       onToggle
     }, (body) => {
-      if (loc)
-        body.append(el2("div", "la-card-location", `\uD83D\uDCCD ${loc}`));
-      if (mood || tfdy) {
-        const bar = el2("div", "la-meta-bar");
-        if (mood)
-          bar.append(el2("span", "la-meta-chip", mood));
-        if (tfdy)
-          bar.append(el2("span", "la-meta-chip la-meta-mono", tfdy));
-        body.append(bar);
+      const fields = el2("dl", "la-agenda-fields");
+      const agenda = childText(entry, "agenda"), why = childText(entry, "why");
+      const actions = agendaLines(agenda), reasons = agendaLines(why);
+      const paired = !onScreen && actions.length > 1 && actions.length === reasons.length && [...actions, ...reasons].every(Boolean);
+      if (!onScreen && missingAgendaFields({ loc: childText(entry, "loc"), agenda, why, end: childText(entry, "end") }).length) {
+        body.append(el2("p", "la-subtitle", "This saved agenda still needs simulation. The next Analyze can fill in missing details."));
       }
-      for (const [k, v] of [
-        ["AGENDA", agenda],
-        ["WHY", why],
-        ["GOAL", goal],
-        ["END", end]
-      ]) {
-        if (!v)
+      for (const [tag, label] of AGENDA_FIELDS) {
+        if (tag === "why" && paired)
+          continue;
+        const value = childText(entry, tag);
+        if (!value)
           continue;
         const row = el2("div", "la-card-detail");
-        row.append(el2("div", "la-card-detail-title", k), el2("div", "la-card-detail-text", v));
-        body.append(row);
+        const detail = el2("dd", "la-card-detail-text");
+        const items = tag === "agenda" ? actions : tag === "why" ? reasons : [];
+        if (items.length > 1) {
+          const list = el2("ul", "la-agenda-list");
+          for (const [i, item] of items.entries()) {
+            if (!item)
+              continue;
+            const step = el2("li", undefined, item);
+            if (tag === "agenda" && paired) {
+              const timing = /^(Now|Next|Then|Step \d+)\s*:\s*/i;
+              const motive = timing.exec(reasons[i]), action = timing.exec(item);
+              const reason = motive && motive[1].toLowerCase() === action?.[1].toLowerCase() ? reasons[i].slice(motive[0].length) : reasons[i];
+              step.append(el2("div", "la-agenda-reason", `Why: ${reason}`));
+            }
+            list.append(step);
+          }
+          detail.append(list);
+        } else
+          detail.textContent = value;
+        row.append(el2("dt", "la-card-detail-title", label), detail);
+        fields.append(row);
       }
-    });
-    container.append(card);
+      if (fields.childElementCount)
+        body.append(fields);
+      else
+        body.append(el2("p", "la-subtitle", "No agenda details recorded."));
+    }));
   }
   return true;
 }
@@ -1788,7 +2041,15 @@ function renderGeneric(root, container, sectionId, sectionColor, collapsible, ex
 }
 function renderStateSection(opts) {
   const { sectionId, sectionLabel, sectionColor, collapsible, raw, container, expandedCards, onToggle } = opts;
-  const { root, blocked } = parseSectionXml(raw);
+  let agendaNotes = [], sectionXml = raw;
+  if (sectionId === "offscreen_agendas") {
+    try {
+      const { notes, rowsXml } = projectOffscreenNotes(raw.trim());
+      agendaNotes = notes;
+      sectionXml = rowsXml ?? raw;
+    } catch {}
+  }
+  const { root, blocked } = parseSectionXml(sectionXml);
   if (blocked) {
     renderEmpty(container, sectionLabel);
     return;
@@ -1804,16 +2065,20 @@ function renderStateSection(opts) {
     container.append(box);
     return;
   }
+  if (agendaNotes.length) {
+    const notes = el2("section", "la-flat-panel");
+    notes.setAttribute("aria-label", "Legacy off-screen notes");
+    notes.append(el2("div", "la-flat-badge", "Legacy off-screen notes (read-only)"), ...agendaNotes.map((note) => el2("div", "la-flat-text", normText(note))));
+    container.append(notes);
+  }
   let handled = false;
   switch (sectionId) {
     case "world":
       handled = renderWorld(root, container);
       break;
     case "onscreen":
-      handled = renderOnScreen(root, container, expandedCards, onToggle);
-      break;
     case "offscreen_agendas":
-      handled = renderOffScreen(root, container, expandedCards, onToggle);
+      handled = renderAgendaCards(sectionId, root, container, expandedCards, onToggle) || agendaNotes.length > 0;
       break;
     case "locations":
       handled = renderLocations(root, container, expandedCards, onToggle);
@@ -2423,14 +2688,17 @@ ${ledgerMenuCss}
   background: var(--la-raised); border: 1px solid #4a3d2e; color: #d4b886;
 }
 .la-card-body { padding: 0.65em 0.75em; display: flex; flex-direction: column; gap: 0.5em; }
-.la-card-subtext { font-size: 0.9em; color: #b8afa3; white-space: normal; overflow-wrap: anywhere; }
-.la-card-location { font-size: 1em; color: #c4b59d; }
 .la-card-detail {
   padding: 0.45em 0.65em; background: var(--la-state-surface, var(--la-base));
   border-radius: 5px; border: 1px solid var(--la-line); border-inline-start: 3px solid var(--la-state-accent, #c4973c);
 }
 .la-card-detail-title { font-size: 1em; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--la-state-accent, #d4b886); margin-bottom: 0.22em; }
 .la-card-detail-text { font-size: 1em; color: #dcd4c8; white-space: normal; overflow-wrap: anywhere; }
+.la-agenda-fields { display: grid; gap: 0.5em; margin: 0; min-width: 0; }
+.la-agenda-fields dd { margin: 0; }
+.la-agenda-list { margin: 0; padding-inline-start: 1.2em; }
+.la-agenda-list li + li { margin-block-start: 0.5em; }
+.la-agenda-reason { color: #c4b59d; }
 .la-card-footer { font-size: 1em; color: #bfb3a6; border-top: 1px solid #26201a; padding-top: 4px; }
 
 /* ── World HUD & Flat panels ── */
@@ -2712,7 +2980,7 @@ ${ledgerMenuCss}
   .la-svg { touch-action: pan-y pinch-zoom; }
 }
 `;
-var STATE_SECTIONS = [
+var STATE_SECTIONS2 = [
   { id: "world", label: "World", icon: "\uD83C\uDF0D", category: "Scene", color: "#4e7a8c", collapsible: false },
   { id: "onscreen", label: "On-Screen", icon: "\uD83D\uDC64", category: "Scene", color: "#8b5a7c", collapsible: true },
   { id: "offscreen_agendas", label: "Off-Screen", icon: "\uD83C\uDF19", category: "Scene", color: "#c4973c", collapsible: true },
@@ -3043,7 +3311,7 @@ function setup(ctx) {
   const sidebar = el4("div", "la-sidebar");
   const stateContent = el4("div", "la-state-content");
   for (const category of CATEGORIES) {
-    const sections = STATE_SECTIONS.filter((s) => s.category === category);
+    const sections = STATE_SECTIONS2.filter((s) => s.category === category);
     if (!sections.length)
       continue;
     sidebar.append(el4("div", "la-sidebar-category", category));
@@ -3092,9 +3360,9 @@ function setup(ctx) {
   const sectionOptions = new Map;
   if (messageMount) {
     const choices = [
-      ...STATE_SECTIONS.slice(0, 3),
+      ...STATE_SECTIONS2.slice(0, 3),
       { id: "map", label: "Atlas Map", icon: "\uD83D\uDDFA" },
-      ...STATE_SECTIONS.slice(3),
+      ...STATE_SECTIONS2.slice(3),
       { id: "ledger", label: "Ledger", icon: "\uD83D\uDCD2" }
     ];
     for (const choice of choices) {
@@ -3610,7 +3878,7 @@ ${tile.summary}` : ""}`;
       statusBar.append(el4("span", "la-status-badge", weather));
   }
   function renderStateContent() {
-    const section = STATE_SECTIONS.find((s) => s.id === state.stateSection);
+    const section = STATE_SECTIONS2.find((s) => s.id === state.stateSection);
     if (section)
       statesSection.dataset.stateTone = stateTone(section);
     const tree = stateContent.getRootNode();

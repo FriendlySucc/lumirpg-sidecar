@@ -4,7 +4,7 @@ import {
   emptyAtlasState,
 } from './geometry.js'
 import { branchLedger, migrateLastInternalState, applyStateDelta, isEmptySection, sectionRoot, nodeText, type InternalState } from './internal-state.js'
-import { applyAnalyzeFields, applyAnalyzeState, onscreenThoughts, validateInventorySection } from './analyze-state.js'
+import { validateOffscreenAgendas, applyAnalyzeFields, applyAnalyzeState, onscreenThoughts, validateInventorySection } from './analyze-state.js'
 import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
 import { sameMapZone } from './map-identity.js'
@@ -832,7 +832,11 @@ function hasAtlasContent(state: InternalState | undefined, map: AtlasState): boo
 
 function applyRebuildProposal({state:seedState,map:baseMap}: Reconstruction,
   parsed: ReturnType<typeof extractUnifiedDelta>, staged = false): Reconstruction {
-  if (staged) return {state:applyAnalyzeState(seedState,parsed.statePatch),map:applyAnalyzeMap(baseMap,parsed.mapPatch)}
+  if (staged) {
+    const state = applyAnalyzeState(seedState,parsed.statePatch)
+    if ('offscreen_agendas' in parsed.statePatch || state.sections.offscreen_agendas !== seedState.sections.offscreen_agendas) validateOffscreenAgendas(state, seedState)
+    return {state,map:applyAnalyzeMap(baseMap,parsed.mapPatch)}
+  }
   const { inv, locations, ...rest } = parsed.statePatch
   let nextInternalState = applyStateDelta(seedState, rest)
   if (locations !== undefined) {
@@ -887,6 +891,7 @@ async function finishCompactRebuild(raw: string, seed: Reconstruction,
     }
   }
   if (draft.map.chartedZones?.some(zone => zone.id === draft.map.maps.local.id)) throw new Error('Active map duplicates an inactive local plan. Previous Atlas kept.')
+  validateOffscreenAgendas(draft.state, seed.state)
   return {...draft,state:onscreenThoughts(draft.state, player),chars}
 }
 
@@ -1293,6 +1298,7 @@ async function runAnalysis(
         userPrompt, editing ? 8192 : 16384)
       if (activeController.signal.aborted || myEpoch !== rt.epoch) return
       const next = finishAnalyze(content, baseMap, seedState, update.nextCt, name)
+      validateOffscreenAgendas(next.state, seedState, editing)
       // All endings of an already committed reply share its turn, including
       // legacy zero or annotated counters that have no numeric predecessor.
       const sameTurn = replacement && record.sourceRevision?.id === latestSource.id ? recordedTurn(record.internalState) : undefined

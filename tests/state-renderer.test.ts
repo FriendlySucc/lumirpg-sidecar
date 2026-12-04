@@ -37,6 +37,72 @@ describe('native Vexa GFX state renderers', () => {
     return container
   }
 
+  test('GM agenda maps the saved fields and lists activities in recorded order', () => {
+    const raw = `<state:offscreen_agendas><ent_off><name>Ada</name><loc>Old quay</loc>
+      <agenda>- Now: Check the log, twice.\n• Next: Wait for &lt;signal&gt; • If late: Return.</agenda>
+      <why>A debt</why><goal>Safe passage</goal><end>Bell rings</end><mood>ParrotMood:uneasy</mood>
+      <tfdy>Friday</tfdy><salience>sal:low</salience></ent_off></state:offscreen_agendas>`
+    const panel = render('offscreen_agendas', raw, ['offscreen_agendas:Ada'])
+    expect(panel.textContent).toContain('GM simulation')
+    expect(panel.textContent).toContain('player knowledge')
+    expect(Array.from(panel.querySelectorAll('li'), n => n.textContent)).toEqual([
+      'Now: Check the log, twice.', 'Next: Wait for <signal>', 'If late: Return.',
+    ])
+    expect(panel.querySelector('signal')).toBeNull()
+    const pairs = Object.fromEntries(Array.from(panel.querySelectorAll('dt'), term => [term.textContent, term.nextElementSibling?.textContent]))
+    expect(pairs).toMatchObject({ 'Current location': 'Old quay', Why: 'A debt', Goal: 'Safe passage',
+      'End condition / trigger': 'Bell rings', Mood: 'ParrotMood:uneasy', TFDY: 'Friday', Salience: 'sal:low' })
+  })
+
+  test('off-screen activities keep each reason directly below its action', () => {
+    const raw = `<state:offscreen_agendas><ent_off><name>Iona</name><loc>Simulated: Ferry workshop</loc>
+      <agenda>Now: Inspect the winch.\nNext: Test it before departure.</agenda>
+      <why>Now: The brake slipped last shift.\nNext: The ferry cannot leave until it clears.</why>
+      <goal>Safe departure</goal><end>Inspection passes</end></ent_off></state:offscreen_agendas>`
+    const panel = render('offscreen_agendas', raw, ['offscreen_agendas:Iona'])
+    const items = Array.from(panel.querySelectorAll('li'), n => n.textContent)
+    expect(items).toEqual([
+      'Now: Inspect the winch.Why: The brake slipped last shift.',
+      'Next: Test it before departure.Why: The ferry cannot leave until it clears.',
+    ])
+    expect(panel.textContent).not.toContain('needs simulation')
+    const legacy = render('offscreen_agendas', '<state:offscreen_agendas><ent_off><name>Iona</name><loc>Unknown</loc></ent_off></state:offscreen_agendas>', ['offscreen_agendas:Iona'])
+    expect(legacy.textContent).toContain('needs simulation')
+    expect(legacy.querySelector('li')).toBeNull()
+  })
+
+  test('off-screen legacy notes are read-only text, with or without a named card', () => {
+    const note = 'Iona — counting crates at North Pier to reconcile the tally.'
+    const row = '<ent_off><name>Iona</name><loc>North Pier</loc><agenda>Count coils</agenda><why>Stock the ferry</why></ent_off>'
+    const legacy = `${note}<![CDATA[ <img src=x>]]><!-- private comment -->`
+    const raw = `<state:offscreen_agendas>${legacy}${row}<ledger>private ledger</ledger>Saved follow-up.</state:offscreen_agendas>`
+    for (const [xml, expanded, count, notes] of [
+      [`<state:offscreen_agendas>${legacy}</state:offscreen_agendas>`, [], 0, ''],
+      [raw, [], 1, 'Saved follow-up.'],
+      [raw, ['offscreen_agendas:Iona'], 1, 'Saved follow-up.'],
+    ] as const) {
+      const panel = render('offscreen_agendas', xml, [...expanded])
+      const block = panel.querySelector('[aria-label="Legacy off-screen notes"]')
+      expect(block?.textContent).toContain(`${note} <img src=x>`)
+      if (notes) expect(block?.textContent).toContain(notes)
+      expect(panel.querySelectorAll('.la-card')).toHaveLength(count)
+      expect(panel.querySelector('img, [contenteditable], textarea')).toBeNull()
+      expect(panel.textContent).not.toMatch(/private comment|private ledger/)
+      expect(block?.textContent).not.toContain('Count coils')
+      if (expanded.length) expect(panel.querySelector('.la-card-body')?.textContent).toContain('Count coils')
+    }
+  })
+
+  test('legacy single action and incomplete on-screen rows do not acquire a location or plan', () => {
+    const raw = `<state:onscreen><ent_on><name>Ada</name><agenda>Wait; listen, then wait.</agenda>
+      <parrott>quiet</parrott><residualMood>wary</residualMood><move>Face the gate</move></ent_on></state:onscreen>`
+    const panel = render('onscreen', raw, ['onscreen:Ada'])
+    expect(Array.from(panel.querySelectorAll('dd'), n => n.textContent)).toEqual(['Wait; listen, then wait.', 'Face the gate', 'quiet', 'wary'])
+    expect(panel.querySelector('li')).toBeNull()
+    expect(panel.textContent).not.toContain('Current location')
+    expect(panel.textContent).not.toContain('End condition')
+  })
+
   test('Pairs renders bidirectional 6-axis bars from emoji matrix when expanded', () => {
     const raw = `<state:pair>
       <pair>

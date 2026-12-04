@@ -25,6 +25,14 @@ REVEALED: full post-turn ledger_status. DORMANT/FORESHADOWED: lifecycle only.
 ${SECTIONS.map(name => `<state:${name}></state:${name}>`).join('\n')}
 </internal_states>`
 
+test('RP receives private agenda as narrator-only continuity, not a discovery', () => {
+  const result = offloadPrompt([{role:'user', content:'I wait.'}], '<internal_states><state:offscreen_agendas><ent_off><name>Ada</name><agenda>Count crates</agenda></ent_off></state:offscreen_agendas></internal_states>')
+  const reference = result.messages.at(-1)?.content
+  expect(reference).toContain('Count crates')
+  expect(reference).toContain('narrator-only')
+  expect(reference).toContain('not player knowledge')
+})
+
 function localPrompts(): Array<{ name: string; content: string; role: 'system' | 'user' | 'assistant'; enabled: boolean }> | undefined {
   // Explicit opt-in; portable tests never read personal runtime data.
   if (process.env.LUMI_ATLAS_TEST_LOCAL_PRESET !== '1') return undefined

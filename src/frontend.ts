@@ -316,14 +316,17 @@ ${ledgerMenuCss}
   background: var(--la-raised); border: 1px solid #4a3d2e; color: #d4b886;
 }
 .la-card-body { padding: 0.65em 0.75em; display: flex; flex-direction: column; gap: 0.5em; }
-.la-card-subtext { font-size: 0.9em; color: #b8afa3; white-space: normal; overflow-wrap: anywhere; }
-.la-card-location { font-size: 1em; color: #c4b59d; }
 .la-card-detail {
   padding: 0.45em 0.65em; background: var(--la-state-surface, var(--la-base));
   border-radius: 5px; border: 1px solid var(--la-line); border-inline-start: 3px solid var(--la-state-accent, #c4973c);
 }
 .la-card-detail-title { font-size: 1em; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--la-state-accent, #d4b886); margin-bottom: 0.22em; }
 .la-card-detail-text { font-size: 1em; color: #dcd4c8; white-space: normal; overflow-wrap: anywhere; }
+.la-agenda-fields { display: grid; gap: 0.5em; margin: 0; min-width: 0; }
+.la-agenda-fields dd { margin: 0; }
+.la-agenda-list { margin: 0; padding-inline-start: 1.2em; }
+.la-agenda-list li + li { margin-block-start: 0.5em; }
+.la-agenda-reason { color: #c4b59d; }
 .la-card-footer { font-size: 1em; color: #bfb3a6; border-top: 1px solid #26201a; padding-top: 4px; }
 
 /* ── World HUD & Flat panels ── */

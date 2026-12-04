@@ -4,6 +4,8 @@ import {
 } from './internal-state.js'
 import { INVENTORY_FORMAT, ITEM_FIELDS, ITEM_CATEGORIES, ITEM_PLACEMENTS } from './inventory-contract.js'
 
+import { OFFSCREEN_FORMAT, missingAgendaFields } from './offscreen-agenda.js'
+
 type Json = string | null | Json[] | View
 interface View { [key: string]: Json }
 
@@ -104,7 +106,8 @@ class Children {
     if (!node) return added ? element(this.tag, added) : ''
     if (!added && !this.replacements.size) return xml.slice(node.start, node.end)
     if (node.selfClosing) return expand(xml, node, added)
-    if (added && !node.children.length) {
+    // The off-screen root has a separate read-only projection of its prose.
+    if (added && !node.children.length && node.name !== 'state:offscreen_agendas') {
       const text = scalar(xml, node)?.replace(/\u2800/g, ' ').trim()
       if (text === undefined || !['', '∅', 'Ø', '—', '-'].includes(text)) throw new Error(`Cannot hide legacy text in ${node.name}`)
     }
@@ -231,6 +234,7 @@ ${INVENTORY_FORMAT}
 Named tables (read/write): exact identity key → changed fields, e.g. {"onscreen":{"Kris Lyons":{"residualMood":"shaken"}}}. New keys with fields add rows. Never trim/rename identities. dam keys A→B; pair keys A↔B.
 ${Object.entries(NAMED).filter(([name]) => name !== 'entityMem').map(([name, spec]) => `${name}: ${spec.fields.join(' ')}`).join('\n')}
 ${LOCATION_PATCH_FORMAT}
+${OFFSCREEN_FORMAT}
 Roster move: destination only, e.g. {"offscreen_agendas":{"Kris Lyons":{"$from":"onscreen","loc":"Inn"}}}; reverse with "$from":"offscreen_agendas". Source must exist, destination absent; moves carry the row.
 entityMem: witness → string array; read all visible facts, write only new ones: {"entityMem":{"Ada":["Saw the ferry | T:dawn | V:sight | C:sure"]}}.
 The indexed lists below read as arrays. Write an object per indexed list: current 0-based index string → updated item, optional "append" → new items. Never send the array itself. Example: {"leads":{"active_leads":{"1":"Found Ada","append":["Check log"]}},"tracks":{"track":{"append":["Ferry | open"]}}}.
@@ -341,6 +345,25 @@ function directTextRuns(xml: string, node: XmlNode): string[] {
     start = child.end
     return text
   })
+}
+
+function offscreenProse(text: string): string {
+  return /^\s*[∅Ø—-]?\s*$/u.test(text.replace(/\u2800/g, ' ')) ? '' : text.trim()
+}
+
+/** Read-only projection. Neither structured writes nor the prompt's XML copy own these notes. */
+export function projectOffscreenNotes(xml?: string): { notes: string[]; rowsXml?: string } {
+  if (!xml) return { notes: [] }
+  const root = sectionRoot(xml, 'offscreen_agendas')
+  const notes = directTextRuns(xml, root).map(offscreenProse).filter(Boolean)
+  const rowsXml = notes.length
+    ? xml.slice(0, root.openEnd) + root.children.map(row => xml.slice(row.start, row.end)).join('') + xml.slice(root.closeStart)
+    : xml
+  return { notes, rowsXml }
+}
+
+export function offscreenNotesReference(notes: string[]): string {
+  return notes.length ? `\nRead-only legacy off-screen notes (do not echo): ${JSON.stringify(notes)}` : ''
 }
 
 function inventoryRows(xml: string, root?: XmlNode) {
@@ -537,6 +560,39 @@ export function onscreenThoughts(state: InternalState, player?: string | null): 
   })
   const thoughts = xml.slice(0, root.openEnd) + rows.map(row => xml.slice(row.start, row.end)).join('') + xml.slice(root.closeStart)
   return thoughts === xml ? state : {...state, sections:{...state.sections, thoughts}}
+}
+
+/** Inspect the merged simulation state, never the sparse proposal alone. */
+export function agendaBackfill(state: InternalState, unchangedFrom?: InternalState): string[] {
+  const xml = state.sections.offscreen_agendas
+  if (!xml) return []
+  const root = sectionRoot(xml, 'offscreen_agendas'), spec = RECORDS.offscreen_agendas
+  if (root.children.some(node => node.name !== spec.tag)) {
+    return ['offscreen_agendas: expected named ent_off rows']
+  }
+  const before = unchangedFrom?.sections.offscreen_agendas
+  const oldRows = before && indexRows(before,sectionRoot(before,'offscreen_agendas'),spec)
+  return [...indexRows(xml,root,spec)].flatMap(([name,row]) => {
+    const old = oldRows && oldRows.get(name)
+    if (before && old && before.slice(old.start,old.end) === xml.slice(row.start,row.end)) return []
+    if (directTextRuns(xml, row).some(text => text.replace(/\u2800/g, ' ').trim())) {
+      return [`${name}: unexpected prose outside the named fields`]
+    }
+    const fields = missingAgendaFields(readFields(xml,row,spec.fields))
+    return fields.length ? [`${name}: ${fields.join(', ')}`] : []
+  })
+}
+
+export function validateOffscreenAgendas(state: InternalState, seed?: InternalState, allowUnchangedRows = false): void {
+  const current = state.sections.offscreen_agendas, prior = seed?.sections.offscreen_agendas
+  if (allowUnchangedRows && current === prior) return
+  if (current !== prior) {
+    // Moving a named row can merge neighboring spans without changing any prose.
+    const prose = (xml?: string) => xml ? offscreenProse(directTextRuns(xml, sectionRoot(xml, 'offscreen_agendas')).join('')) : ''
+    if (prose(current) !== prose(prior)) throw new Error('offscreen_agendas: legacy off-screen prose is read-only. Previous Atlas kept.')
+  }
+  const holes = agendaBackfill(state, allowUnchangedRows ? seed : undefined)
+  if (holes.length) throw new Error(`Backfill offscreen_agendas — ${holes.join('; ')}. Previous Atlas kept.`)
 }
 
 /** Sparse JSON view, not a serialization format for InternalState. */

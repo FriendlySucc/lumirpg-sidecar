@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { applyAnalyzeState, projectAnalyzeState } from '../src/analyze-state.js'
+import { applyAnalyzeState, projectAnalyzeState, validateOffscreenAgendas } from '../src/analyze-state.js'
 import { migrateLastInternalState, renderStateForPrompt, STATE_SECTIONS } from '../src/internal-state.js'
 import { encodeStoredState, decodeStoredState } from '../src/state-storage.js'
 
@@ -239,6 +239,20 @@ test('empty edits do not seed absent groups; adding children must not hide non-p
   expect(() => applyAnalyzeState(current, { vent: { vent: 'New note' } })).toThrow()
   const blank = { sections: { leads: '<state:leads><usable empty="true">∅<!--legacy--></usable></state:leads>' } }
   expect(applyAnalyzeState(blank, { leads: { usable: { append: ['Arrived'] } } }).sections.leads).toBe(blank.sections.leads.replace('</usable>', '<lead>Arrived</lead></usable>'))
+})
+
+test('off-screen validation compares candidate direct prose against the prior seed, not just row validity', () => {
+  const state = (body: string) => ({sections:{offscreen_agendas:`<state:offscreen_agendas>${body}</state:offscreen_agendas>`}})
+  const row = '<ent_off><name>Iona</name><loc>North Pier</loc><agenda>Count coils</agenda><why>Stock the ferry</why></ent_off>'
+  const seed = state(`North Pier &amp; ferry. ${row} Second note.`)
+  expect(() => validateOffscreenAgendas(state(`North Pier &amp; ferry. ${row} Second note.`), seed)).not.toThrow()
+  for (const body of [row, `North Pier &amp; ferry. ${row} Changed note.`, `North Pier &amp; ferry. ${row} Second note. New note.`]) {
+    expect(() => validateOffscreenAgendas(state(body), seed)).toThrow(/legacy off-screen prose/i)
+  }
+  expect(() => validateOffscreenAgendas({sections:{}}, seed)).toThrow(/legacy off-screen prose/i)
+  const moved = applyAnalyzeState(seed,{onscreen:{Iona:{$from:'offscreen_agendas'}}})
+  expect(moved.sections.offscreen_agendas).toBe(seed.sections.offscreen_agendas.replace(row,''))
+  expect(() => validateOffscreenAgendas(moved, seed)).not.toThrow()
 })
 
 test('thoughts follow the final roster without erasing omitted answers or offscreen continuity', () => {

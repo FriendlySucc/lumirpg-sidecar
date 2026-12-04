@@ -1,5 +1,7 @@
 /* ── Native Vexa-style GFX state renderers (pure safe DOM, zero innerHTML) ── */
 import { THOUGHT_QUESTIONS } from './cast-simulation.js'
+import { projectOffscreenNotes } from './analyze-state.js'
+import { agendaLines, missingAgendaFields } from './offscreen-agenda.js'
 import { renderTrackedInventory } from './inventory-panel.js'
 
 export const LEDGER_ELEMENT = /^(?:(?:[\w.-]+:)?(?:details|ledger|activation)|ledger:[\w.-]+)$/i
@@ -180,121 +182,75 @@ function renderWorld(root: Element, container: HTMLElement): boolean {
   return true
 }
 
-/* ── 2. On-Screen characters (collapsible) ── */
-function renderOnScreen(
+/* ── 2–3. On-screen cast and off-screen GM agendas ── */
+const AGENDA_FIELDS = [
+  ['loc', 'Current location'], ['agenda', 'Current activity / plans'], ['move', 'Move'],
+  ['why', 'Why'], ['goal', 'Goal'], ['end', 'End condition / trigger'],
+  ['mood', 'Mood'], ['parrott', 'Emotion'], ['residualMood', 'Residual mood'],
+  ['tfdy', 'TFDY'], ['salience', 'Salience'],
+] as const
+
+function renderAgendaCards(
+  sectionId: 'onscreen' | 'offscreen_agendas',
   root: Element,
   container: HTMLElement,
   expandedCards: Set<string>,
   onToggle: () => void,
 ): boolean {
-  const entries = childrenByTag(root, 'ent_on')
-  if (!entries.length) {
-    const t = normText(root.textContent)
-    if (isEmptyVal(t)) {
-      container.append(el('p', 'la-subtitle', 'Nobody else on-screen right now.'))
-      return true
-    }
-    return false
+  const onScreen = sectionId === 'onscreen'
+  const entries = childrenByTag(root, onScreen ? 'ent_on' : 'ent_off')
+  if (!entries.length && isEmptyVal(root.textContent ?? '')) {
+    if (!onScreen) return false
+    container.append(el('p', 'la-subtitle', 'Nobody else on-screen right now.'))
+    return true
   }
-  for (const entry of entries) {
-    const name = childText(entry, 'name') || 'Character'
-    const sal = childText(entry, 'salience').replace(/^sal:\s*/i, '')
-    const parrott = childText(entry, 'parrott')
-    const residual = childText(entry, 'residualMood')
-    const tfdy = childText(entry, 'tfdy')
-    const agenda = childText(entry, 'agenda')
-    const why = childText(entry, 'why')
-    const end = childText(entry, 'end')
-    const move = childText(entry, 'move')
-
-    const card = makeCollapsibleCard(
-      {
-        cardId: `onscreen:${name}`,
-        icon: '👤',
-        title: name,
-        badge: sal ? `SAL ${sal}` : undefined,
-        accentColor: '#c084fc',
-        expandedCards,
-        onToggle,
-      },
-      (body) => {
-        if (parrott || tfdy) {
-          const bar = el('div', 'la-meta-bar')
-          if (parrott) bar.append(el('span', 'la-meta-chip', parrott))
-          if (tfdy) bar.append(el('span', 'la-meta-chip la-meta-mono', tfdy))
-          body.append(bar)
-        }
-        if (residual) body.append(el('div', 'la-card-subtext', residual))
-        for (const [k, v] of [
-          ['AGENDA', agenda],
-          ['WHY', why],
-          ['END', end],
-          ['MOVE', move],
-        ] as const) {
-          if (!v) continue
-          const row = el('div', 'la-card-detail')
-          row.append(el('div', 'la-card-detail-title', k), el('div', 'la-card-detail-text', v))
-          body.append(row)
-        }
-      },
-    )
-    container.append(card)
-  }
-  return true
-}
-
-/* ── 3. Off-Screen agendas (collapsible) ── */
-function renderOffScreen(
-  root: Element,
-  container: HTMLElement,
-  expandedCards: Set<string>,
-  onToggle: () => void,
-): boolean {
-  const entries = childrenByTag(root, 'ent_off')
   if (!entries.length) return false
-  for (const entry of entries) {
-    const name = childText(entry, 'name') || 'Character'
-    const loc = childText(entry, 'loc')
-    const sal = childText(entry, 'salience').replace(/^sal:\s*/i, '')
-    const mood = childText(entry, 'mood').replace(/^Parrot(?:Mood|Emotion):\s*/i, '')
-    const tfdy = childText(entry, 'tfdy')
-    const agenda = childText(entry, 'agenda')
-    const why = childText(entry, 'why')
-    const goal = childText(entry, 'goal')
-    const end = childText(entry, 'end')
-
-    const card = makeCollapsibleCard(
-      {
-        cardId: `offscreen_agendas:${name}`,
-        icon: '🌙',
-        title: name,
-        badge: sal ? `SIG ${sal}` : undefined,
-        accentColor: '#c4973c',
-        expandedCards,
-        onToggle,
-      },
-      (body) => {
-        if (loc) body.append(el('div', 'la-card-location', `📍 ${loc}`))
-        if (mood || tfdy) {
-          const bar = el('div', 'la-meta-bar')
-          if (mood) bar.append(el('span', 'la-meta-chip', mood))
-          if (tfdy) bar.append(el('span', 'la-meta-chip la-meta-mono', tfdy))
-          body.append(bar)
-        }
-        for (const [k, v] of [
-          ['AGENDA', agenda],
-          ['WHY', why],
-          ['GOAL', goal],
-          ['END', end],
-        ] as const) {
-          if (!v) continue
-          const row = el('div', 'la-card-detail')
-          row.append(el('div', 'la-card-detail-title', k), el('div', 'la-card-detail-text', v))
-          body.append(row)
-        }
-      },
-    )
-    container.append(card)
+  container.append(el('p', 'la-subtitle', 'GM simulation — these records are not necessarily player knowledge.'))
+  for (const [index, entry] of entries.entries()) {
+    const name = childText(entry, 'name')
+    container.append(makeCollapsibleCard({
+      cardId: name ? `${sectionId}:${name}` : `${sectionId}:unnamed:${index}`,
+      icon: onScreen ? '👤' : '🌙', title: name || 'Unnamed character',
+      accentColor: onScreen ? '#c084fc' : '#c4973c', expandedCards, onToggle,
+    }, body => {
+      const fields = el('dl', 'la-agenda-fields')
+      const agenda = childText(entry, 'agenda'), why = childText(entry, 'why')
+      const actions = agendaLines(agenda), reasons = agendaLines(why)
+      const paired = !onScreen && actions.length > 1 && actions.length === reasons.length &&
+        [...actions, ...reasons].every(Boolean)
+      if (!onScreen && missingAgendaFields({loc:childText(entry, 'loc'), agenda, why, end:childText(entry, 'end')}).length) {
+        body.append(el('p', 'la-subtitle', 'This saved agenda still needs simulation. The next Analyze can fill in missing details.'))
+      }
+      for (const [tag, label] of AGENDA_FIELDS) {
+        if (tag === 'why' && paired) continue
+        const value = childText(entry, tag)
+        if (!value) continue
+        const row = el('div', 'la-card-detail')
+        const detail = el('dd', 'la-card-detail-text')
+        const items = tag === 'agenda' ? actions : tag === 'why' ? reasons : []
+        if (items.length > 1) {
+          const list = el('ul', 'la-agenda-list')
+          for (const [i, item] of items.entries()) {
+            if (!item) continue
+            const step = el('li', undefined, item)
+            if (tag === 'agenda' && paired) {
+              // Only suppress a timing label if its action uses that same label.
+              const timing = /^(Now|Next|Then|Step \d+)\s*:\s*/i
+              const motive = timing.exec(reasons[i]), action = timing.exec(item)
+              const reason = motive && motive[1].toLowerCase() === action?.[1].toLowerCase()
+                ? reasons[i].slice(motive[0].length) : reasons[i]
+              step.append(el('div', 'la-agenda-reason', `Why: ${reason}`))
+            }
+            list.append(step)
+          }
+          detail.append(list)
+        } else detail.textContent = value
+        row.append(el('dt', 'la-card-detail-title', label), detail)
+        fields.append(row)
+      }
+      if (fields.childElementCount) body.append(fields)
+      else body.append(el('p', 'la-subtitle', 'No agenda details recorded.'))
+    }))
   }
   return true
 }
@@ -1371,7 +1327,15 @@ export function renderStateSection(opts: {
   onToggle: () => void
 }): void {
   const { sectionId, sectionLabel, sectionColor, collapsible, raw, container, expandedCards, onToggle } = opts
-  const { root, blocked } = parseSectionXml(raw)
+  let agendaNotes: string[] = [], sectionXml = raw
+  if (sectionId === 'offscreen_agendas') {
+    try {
+      const {notes, rowsXml} = projectOffscreenNotes(raw.trim())
+      agendaNotes = notes
+      sectionXml = rowsXml ?? raw
+    } catch { /* Use the existing renderer fallback for noncanonical input. */ }
+  }
+  const { root, blocked } = parseSectionXml(sectionXml)
   if (blocked) {
     renderEmpty(container, sectionLabel)
     return
@@ -1388,16 +1352,21 @@ export function renderStateSection(opts: {
     return
   }
 
+  if (agendaNotes.length) {
+    const notes = el('section', 'la-flat-panel')
+    notes.setAttribute('aria-label', 'Legacy off-screen notes')
+    notes.append(el('div', 'la-flat-badge', 'Legacy off-screen notes (read-only)'),
+      ...agendaNotes.map(note => el('div', 'la-flat-text', normText(note))))
+    container.append(notes)
+  }
   let handled = false
   switch (sectionId) {
     case 'world':
       handled = renderWorld(root, container)
       break
     case 'onscreen':
-      handled = renderOnScreen(root, container, expandedCards, onToggle)
-      break
     case 'offscreen_agendas':
-      handled = renderOffScreen(root, container, expandedCards, onToggle)
+      handled = renderAgendaCards(sectionId, root, container, expandedCards, onToggle) || agendaNotes.length > 0
       break
     case 'locations':
       handled = renderLocations(root, container, expandedCards, onToggle)

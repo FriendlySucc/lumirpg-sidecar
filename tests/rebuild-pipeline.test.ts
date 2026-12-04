@@ -44,7 +44,7 @@ test('three groups receive every message and all lore, with validated names and 
   const opening = 'First scene ' + 'x'.repeat(20000) + ' end scene.'
   const run = staged([
     patch({ entity_state: { Inez: { private: 'Personal-only secret' } } }),
-    patch({ ...location, offscreen_agendas: { Ben: { loc: 'Outer Quay', agenda: 'Private agenda' } } }),
+    patch({ ...location, offscreen_agendas: { Ben: { loc: 'Simulated: Outer Quay', agenda: 'Now: Copy the shipping log.\nNext: Compare entries after sunset.', why: 'Now: Preserve the original tallies.\nNext: Check for a duplicate manifest.' } } }),
     patch({}, region),
   ], { messages: [{ role: 'user', content: opening }, { role: 'assistant', content: 'Closing scene.' }], background })
   const result = await run.result
@@ -56,10 +56,28 @@ test('three groups receive every message and all lore, with validated names and 
     expect(call.prompt).toContain(opening)
     expect(call.prompt.indexOf('Closing scene.')).toBeGreaterThan(call.prompt.indexOf(opening))
   }
+  expect(run.calls[1].prompt).toContain('current private GM position')
+  expect(run.calls[1].prompt).toMatch(/Now: .+\\nNext: /)
+  expect(run.calls[2].prompt).toContain('simulated for a GM-authored position')
   expect(run.calls[1].prompt).toContain('Inez')
   for (const anchor of ['Inez', 'Ben', 'Outer Quay', 'dock', 'North Dock']) expect(run.calls[2].prompt).toContain(anchor)
-  for (const secret of ['Personal-only secret', 'Private agenda']) expect(run.calls[2].prompt).not.toContain(secret)
+  for (const secret of ['Personal-only secret', 'Copy the shipping log', 'duplicate manifest']) expect(run.calls[2].prompt).not.toContain(secret)
   expect(result.map.maps.region.currentTileId).toBe('dock')
+})
+
+test('staged Rebuild keeps off-screen prose as separate simulation-only reference', async () => {
+  const note = 'Iona — counting crates at North Pier to reconcile the tally.'
+  const offscreen_agendas = `<state:offscreen_agendas>${note}</state:offscreen_agendas>`
+  const seed = {...blank(),state:{sections:{offscreen_agendas}}}
+  const run = staged([patch(),patch({offscreen_agendas:{Iona:{loc:'North Pier',agenda:'Counting crates',why:'Reconcile the tally'}}}),patch()], {seed})
+  const result = await run.result
+  expect(run.calls.map(c => c.id)).toEqual(stages)
+  expect(run.calls[0].prompt).not.toContain(note)
+  expect(run.calls[1].prompt).toContain(`Read-only legacy off-screen notes (do not echo): ${JSON.stringify([note])}`)
+  expect(run.calls[1].prompt).not.toContain('Incomplete off-screen records')
+  expect(run.calls[2].prompt).toContain('"offscreen":[{"name":"Iona","loc":"North Pier"}]')
+  expect(run.calls[2].prompt).not.toContain(note)
+  expect(result.state.sections.offscreen_agendas).toContain(`${note}<ent_off><name>Iona</name>`)
 })
 
 const ledgerStage = {
@@ -181,7 +199,7 @@ test('all 18 sections survive a grouped rebuild with over 75k characters and no 
   const body = 'Established detail. '.repeat(1900)
   const personal = { entity_state:{Ada:{persona:body}}, entityMem:{Ada:['Ferry crossing']},
     dam:{'Ada→Ben':{intent:'Help'}}, pair:{'Ada↔Ben':{mode:'WARM'}}, inv:{items:{compass:{name:'Compass'}}} }
-  const simulation = { thoughts:{Ada:{tQ1:'Return'}, Ben:{tQ1:'Absent'}, Sam:{tQ1:'Player secret'}}, world:{loc:'Wharf'}, onscreen:{Ada:{move:'Wait'}, Sam:{move:'Stay'}}, offscreen_agendas:{Ben:{loc:'Bank'}}, ...location,
+  const simulation = { thoughts:{Ada:{tQ1:'Return'}, Ben:{tQ1:'Absent'}, Sam:{tQ1:'Player secret'}}, world:{loc:'Wharf'}, onscreen:{Ada:{move:'Wait'}, Sam:{move:'Stay'}}, offscreen_agendas:{Ben:{loc:'Bank',agenda:'Now: Check the river gauge.\nNext: Signal when the water falls.',why:'Now: The reach was flooded yesterday.\nNext: The ferryman needs a safe crossing.'}}, ...location,
     reputation:{Guild:{standing:'Trusted'}}, tracks:{main:'Return'}, arc:{info:'Cross'}, leads:{active_leads:{append:['Visit port']}},
     chekhov:{chamber:{append:['Letter']}}, story_notes:{threads:body}, notebook:{ent:{append:['Tide out']}}, vent:{vent:'Wait'} }
   const run = staged([patch(personal), patch(simulation), patch({}, {...region, localZones:[home]})], {playerName:'Sam'})

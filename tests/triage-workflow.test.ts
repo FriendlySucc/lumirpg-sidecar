@@ -33,7 +33,7 @@ function groupedResponse(stage: string) {
     case 'simulation': return {statePatch:{
       thoughts:{'Ferry Captain':{tQ1:'Catch the tide.'}, 'Actor 35':{tQ1:'Not here.'}},
       world:{time:'Dusk',loc:'North Dock'}, onscreen:{'Ferry Captain':{move:'Wait'}},
-      offscreen_agendas:cast(i => ({loc:'Reed Bank',agenda:`Agenda ${i}. ${'Inspect the ferry crossing. '.repeat(34)}`})),
+      offscreen_agendas:cast(i => ({loc:'Reed Bank',why:'Keep the route open for the ferry',agenda:`Agenda ${i}. ${'Inspect the ferry crossing. '.repeat(34)}`})),
       locations:{loc_rend:{bank:{name:'Reed Bank'}}}, reputation:{'Ferry Guild':{standing:'Trusted'}},
       tracks:{main:'The crossing'}, arc:{info:'Return to the docks'}, leads:{active_leads:{append:['Visit port']}},
       chekhov:{chamber:{append:['Letter']}}, story_notes:{threads:'Find the ferry'}, notebook:{ent:{append:['Tide out']}}, vent:{vent:'Stand by'},
@@ -114,6 +114,181 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   }
   return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
 }
+
+test('Analyze names legacy agenda holes, rejects a quiet turn, then accepts paired backfill', async()=>{
+  const saved = legacy()
+  Object.assign(saved.internalState.sections,{offscreen_agendas:'<state:offscreen_agendas><ent_off><name>Iona</name><loc>Pier</loc></ent_off></state:offscreen_agendas>'})
+  const h = await harness([...old,msg('a2','assistant','The tide rises.')],{[legacyKey]:saved})
+  const failed = await h.run()
+  expect(failed.status).toBe('error')
+  expect(failed.message).toMatch(/Iona.*agenda.*why/)
+  expect(h.requests[0].messages[1].content).toMatch(/backfill.*Iona/i)
+  expect(h.requests).toHaveLength(1)
+  expect(h.files.has(jsonKey)).toBe(false)
+  const agenda = 'Coil the lines\nLoad the crates', why = 'Keep the deck clear\nMeet the sailing deadline'
+  h.result.next = {statePatch:{offscreen_agendas:{Iona:{agenda,why}}},mapPatch:{}}
+  expect((await h.run()).internalState.sections.offscreen_agendas).toContain(`<agenda>${agenda}</agenda><why>${why}</why>`)
+})
+
+test.each(['XML','ops'])('compact first build rejects placeholder whereabouts in decoded %s', async(format)=>{
+  const h = await harness(old,{})
+  const xml = '<ent_off><name>Iona</name><loc>Unknown</loc><agenda>Count coils</agenda><why>Stock the ferry</why></ent_off>'
+  const offscreen_agendas = format === 'XML' ? `<state:offscreen_agendas>${xml}</state:offscreen_agendas>` : {ops:[{op:'append',path:[],xml}]}
+  h.result.next = {statePatch:{offscreen_agendas},mapPatch:{}}
+  const result = await h.run()
+  expect(result.status).toBe('error')
+  expect(result.message).toMatch(/Iona.*loc/)
+  expect(h.files.has(jsonKey)).toBe(false)
+})
+
+const legacyOffscreenNote = 'Iona — counting crates at North Pier to reconcile the tally.'
+const offscreenSeed = `<state:offscreen_agendas>${legacyOffscreenNote}</state:offscreen_agendas>`
+const ionaAgenda = {loc:'North Pier',agenda:'Counting crates',why:'Reconcile the tally'}
+const ionaRow = '<ent_off><name>Iona</name><loc>North Pier</loc><agenda>Counting crates</agenda><why>Reconcile the tally</why></ent_off>'
+
+test('ordinary Analyze saves a quiet legacy off-screen note and later adds and reloads a named row', async()=>{
+  const saved = legacy()
+  Object.assign(saved.internalState.sections,{offscreen_agendas:offscreenSeed})
+  const h = await harness([...old,msg('a2','assistant','The tide rises.')],{[legacyKey]:saved})
+  const unchanged = await h.run('auto')
+  expect(unchanged.status).toBe('ready')
+  expect(unchanged.internalState.sections.offscreen_agendas).toBe(offscreenSeed)
+  expect(h.requests).toHaveLength(1)
+  const data = JSON.parse(h.requests[0].messages[1].content)
+  expect(data.backfill).toBeUndefined()
+  expect(data.atlas.state.offscreen_agendas).toEqual({})
+  expect(data.atlas.legacyOffscreenNotes).toEqual([legacyOffscreenNote])
+
+  h.rows.push(msg('a3','assistant','Shipping resumes.'))
+  h.result.next = {statePatch:{offscreen_agendas:{Iona:ionaAgenda}},mapPatch:{}}
+  const updated = await h.run('auto')
+  expect(updated.status).toBe('ready')
+  const coexist = offscreenSeed.replace('</state:offscreen_agendas>', `${ionaRow}</state:offscreen_agendas>`)
+  expect(updated.internalState.sections.offscreen_agendas).toBe(coexist)
+  expect(h.requests).toHaveLength(2)
+
+  const restarted = await harness(h.rows,Object.fromEntries(h.files))
+  expect((await restarted.init()).internalState.sections.offscreen_agendas).toBe(coexist)
+  restarted.rows.push(msg('a4','assistant','The ships wait.'))
+  expect((await restarted.run('auto')).internalState.sections.offscreen_agendas).toBe(coexist)
+  expect(restarted.requests).toHaveLength(1)
+  const reloaded = JSON.parse(restarted.requests[0].messages[1].content)
+  expect(reloaded.atlas.state.offscreen_agendas).toEqual({Iona:ionaAgenda})
+  expect(reloaded.atlas.legacyOffscreenNotes).toEqual([legacyOffscreenNote])
+})
+
+test('compact Rebuild can append a named row with ops without changing the saved note', async()=>{
+  const rows = [...old, msg('a2','assistant',`Shipping resumes.<internal_states>${offscreenSeed}</internal_states>`)]
+  const h = await harness(rows)
+  h.result.next = {statePatch:{offscreen_agendas:{ops:[{op:'append',path:[],xml:ionaRow}]}},mapPatch:{}}
+  const result = await h.run('rebuild')
+  expect(result.status).toBe('ready')
+  expect(result.internalState.sections.offscreen_agendas).toBe(offscreenSeed.replace('</state:offscreen_agendas>', `${ionaRow}</state:offscreen_agendas>`))
+  expect(h.requests).toHaveLength(1)
+})
+
+test.each([
+  ['new XML prose', '', `<state:offscreen_agendas>${legacyOffscreenNote}${ionaRow}</state:offscreen_agendas>`, /legacy off-screen prose/i],
+  ['changed XML prose', offscreenSeed, '<state:offscreen_agendas>Invented note.</state:offscreen_agendas>', /bounded edits.*offscreen_agendas/i],
+  ['ops prose inside a new row', offscreenSeed, {ops:[{op:'append',path:[],xml:ionaRow.replace('<name>', 'Invented note.<name>')}]}, /Iona.*prose/i],
+] as const)('compact Rebuild rejects %s without writing over a prior Atlas', async(_label, seed, offscreen_agendas, diagnostic)=>{
+  const saved = legacy()
+  const rows = [...old, msg('a2','assistant',`Shipping resumes.${seed ? `<internal_states>${seed}</internal_states>` : ''}`)]
+  const h = await harness(rows, {[legacyKey]:saved})
+  h.result.next = {statePatch:{offscreen_agendas},mapPatch:{}}
+  const result = await h.run('rebuild')
+  expect(result.status).toBe('error')
+  expect(result.message).toMatch(diagnostic)
+  expect(h.files.has(jsonKey)).toBe(false)
+  expect(h.files.get(legacyKey)).toEqual(saved)
+  expect(h.writes).not.toContain(jsonKey)
+})
+
+test('a grouped first build rejects an omitted legacy agenda before spending the map call', async()=>{
+  const rows = longRows()
+  rows[rows.length-1] = {...rows.at(-1)!,content:rows.at(-1)!.content +
+    '<internal_states><state:offscreen_agendas><ent_off><name>Iona</name><loc>Location unknown</loc></ent_off></state:offscreen_agendas></internal_states>'}
+  const h = await harness(rows,{})
+  const run = stagedFixture({respond:stage=>stage === 'simulation' ? {content:JSON.stringify(quiet)} : undefined})
+  ;(globalThis as Bag).spindle.generate.rawStream = run.stream
+  const failure = await h.run()
+  expect(failure.status).toBe('error')
+  expect(failure.message).toMatch(/Iona.*concrete place/)
+  expect(run.seen.map(call => call.stage)).toEqual(['personal','simulation','simulation'])
+  expect(run.seen[2].text).toMatch(/Diagnostic.*Iona/)
+  expect(h.files.has(jsonKey)).toBe(false)
+  expect(h.files.get(draftKey).steps.map((step:Bag) => step.id)).toEqual(['personal'])
+})
+
+test('grouped Rebuild revalidates a saved simulation step without rerunning personal', async()=>{
+  const h = await harness(longRows(),{})
+  const host = (globalThis as Bag).spindle
+  host.generate.rawStream = stagedFixture({stopAt:'map'}).stream
+  expect((await h.run('rebuild')).status).toBe('error')
+  const step = h.files.get(draftKey).steps[1]
+  const proposal = JSON.parse(step.output)
+  proposal.statePatch.offscreen_agendas['Actor 1'].agenda = 'Now: TBD'
+  step.output = JSON.stringify(proposal)
+  const retry = stagedFixture()
+  host.generate.rawStream = retry.stream
+  expect((await h.run('rebuild')).status).toBe('ready')
+  expect(retry.seen.map(call => call.stage)).toEqual(['simulation','map'])
+})
+
+test('Analyze rejects a historical place as the only current simulation and keeps the prior save', async()=>{
+  const h = await harness([...old,msg('a2','assistant','The tide rises.')])
+  h.result.next = {statePatch:{offscreen_agendas:{Iona:{loc:'Last known: Ferry workshop',agenda:'Now: Counting crates',why:'Now: Find the missing delivery'}}},mapPatch:{}}
+  const result = await h.run()
+  expect(result.status).toBe('error')
+  expect(result.message).toMatch(/Iona.*concrete place/)
+  expect(h.requests).toHaveLength(1)
+  expect(h.files.has(jsonKey)).toBe(false)
+})
+
+test.each([
+  ['loc', 'Unknown (not yet established)'],
+  ['loc', 'Simulated: [Unknown]'],
+  ['loc', 'Last known [not yet established]'],
+  ['agenda', 'Now: N/A (off-screen)'],
+  ['agenda', 'Now: N.A. [off-screen]'],
+  ['agenda', 'Now: TBD [waiting for details].'],
+  ['why', 'No information (off-screen)'],
+  ['why', 'Motive: Unknown (off-screen)'],
+  ['why', 'Reason: [Not specified] (off-screen)'],
+])('Analyze rejects qualified %s placeholder %s without replacing the prior save', async(field, value)=>{
+  const saved = legacy()
+  const h = await harness([...old,msg('a2','assistant','The tide rises.')],{[legacyKey]:saved})
+  const row = {loc:'North Pier',agenda:'Counting crates',why:'Reconcile the tally',[field]:value}
+  h.result.next = {statePatch:{offscreen_agendas:{Iona:row}},mapPatch:{}}
+  const result = await h.run('auto')
+  expect(result.status).toBe('error')
+  expect(result.message).toMatch(new RegExp(`Iona.*${field}`))
+  expect(h.requests).toHaveLength(1)
+  expect(h.files.has(jsonKey)).toBe(false)
+  expect(h.files.get(legacyKey)).toEqual(saved)
+})
+
+test('Analyze accepts specific whereabouts, work and motives with qualifiers', async()=>{
+  const h = await harness([...old,msg('a2','assistant','The tide rises.')])
+  const loc = 'Simulated: North Pier (ferry workshop) [off-screen]'
+  const agenda = 'Now: Working at the ferry workshop (off-screen)\nNext: Count crates [after sunset]'
+  const why = 'Now: The brake slipped (last shift)\nNext: Reconcile the tally [before departure]'
+  h.result.next = {statePatch:{offscreen_agendas:{Iona:{loc,agenda,why}}},mapPatch:{}}
+  const result = await h.run('auto')
+  expect(result.status).toBe('ready')
+  expect(result.internalState.sections.offscreen_agendas).toContain(`<loc>${loc}</loc><agenda>${agenda}</agenda><why>${why}</why>`)
+  expect(h.requests).toHaveLength(1)
+})
+
+test('direct edits can leave legacy holes alone but cannot create new incomplete rows', async()=>{
+  const saved = legacy()
+  Object.assign(saved.internalState.sections,{offscreen_agendas:'<state:offscreen_agendas><ent_off><name>Ada</name></ent_off></state:offscreen_agendas>'})
+  const h = await harness([...old],{[legacyKey]:saved})
+  h.result.next = {statePatch:{offscreen_agendas:{Ben:{end:'Missing: No evidence'}}},mapPatch:{}}
+  expect((await h.run('edit','Correct Ben.')).status).toBe('error')
+  h.result.next = {statePatch:{offscreen_agendas:{Ben:{end:'Missing: Swept away in the pier collapse'}}},mapPatch:{}}
+  expect((await h.run('edit','Record the collapse.')).status).toBe('ready')
+})
 
 test('swiping a legacy offset counter preserves the turn even without a previous checkpoint', async()=>{
   const rows = [...old]
@@ -1120,7 +1295,7 @@ test('Rebuild includes older visible transcript and background; the next Analyze
   expect(text).toContain('retain earlier visited hubs and confirmed routes')
   h.bgReads.length=0
   rows.push(msg('u3','user','We return three days later.'),msg('a3','assistant','The flooding has cut off the road. The courier made it to the port.'))
-  h.result.next = {tier:'timeskip', statePatch:{world:{time:'Morning',weather:'Flooding'}, offscreen_agendas:{Courier:{loc:'Port',agenda:'Deliver the letter'}}}, mapPatch:{}}
+  h.result.next = {tier:'timeskip', statePatch:{world:{time:'Morning',weather:'Flooding'}, offscreen_agendas:{Courier:{loc:'Port',agenda:'Deliver the letter',why:'Warn the harbor master'}}}, mapPatch:{}}
   const later = await h.run()
   expect(h.requests).toHaveLength(2)
   expect(h.requests[1].parameters.max_tokens ?? Infinity).toBeGreaterThanOrEqual(h.requests[0].parameters.max_tokens ?? 8192)
@@ -1283,7 +1458,7 @@ test('an unseen lorebook cast member survives Rebuild and progresses in Analyze'
     return {data:[{id:'hidden',disabled:true,content:'DISABLED CAST'},{id:'unseen',comment:name,content:'Ferry captain working from the north pier. Waiting for the tide.'}],total:30}
   }
   h.result.next = {statePatch:{
-    offscreen_agendas:{records:[{name,fields:{loc:'North Pier',agenda:'Waiting for the tide',goal:'Open the ferry route'}}]},
+    offscreen_agendas:{records:[{name,fields:{loc:'North Pier',agenda:'Waiting for the tide',why:'The ferry needs deeper water',goal:'Open the ferry route'}}]},
     thoughts:{records:[{name,fields:thoughts},{name:'Ada',fields:thoughts},{name:'Kris Lyons',fields:{tQ1:'Player secret'}}]},
     onscreen:{records:[{name:'Ada',fields:{move:'Wait'}},{name:'Kris Lyons',fields:{move:'Stay'}}]},
   },mapPatch:{}}

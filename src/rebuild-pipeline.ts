@@ -1,7 +1,7 @@
 import { extractJsonObject, isMapId, SCALES } from './geometry.js'
 import type { AtlasState, MapLayer } from './types.js'
-import { ANALYZE_STATE_FORMAT, onscreenThoughts, projectAnalyzeState } from './analyze-state.js'
-import { CAST_THOUGHTS_RULES } from './cast-simulation.js'
+import { ANALYZE_STATE_FORMAT, agendaBackfill, offscreenNotesReference, onscreenThoughts, projectAnalyzeState, projectOffscreenNotes, validateOffscreenAgendas } from './analyze-state.js'
+import { CAST_AGENDA_RULES, CAST_PIN_RULES, CAST_THOUGHTS_RULES } from './cast-simulation.js'
 import { ANALYZE_MAP_FORMAT } from './analyze-map.js'
 import type { PromptMessage } from './prompt.js'
 import { isEmptySection, STATE_SECTIONS, type InternalState } from './internal-state.js'
@@ -22,7 +22,7 @@ function ownPatch(raw: Record<string, unknown>, part: keyof Proposal): Record<st
 
 export interface Reconstruction { state: InternalState; map: AtlasState }
 interface Checkpoint { key: string; steps: {id: string; output: string}[] }
-export const REBUILD_PROTOCOL = 4
+export const REBUILD_PROTOCOL = 5
 export const SMALL_REBUILD_TOKENS = 8192
 const LARGE_INPUT_CHARS = 48_000
 const OUTPUT_TOKENS = 16_384
@@ -77,7 +77,7 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-// Only public spatial anchors and identities cross into the map reference. Private
+// Only spatial anchors (including labeled private positions) and identities cross into the map reference. Private
 // thoughts, memories and agendas stay in the state draft.
 function sceneReference(view: ReturnType<typeof projectAnalyzeState>) {
   const identities = [...new Set(['entity_state', 'thoughts', 'entityMem', 'onscreen', 'offscreen_agendas']
@@ -179,6 +179,7 @@ export async function runRebuildPipeline(options: PipelineOptions): Promise<Reco
         if (output.length > MAX_STEP_CHARS) throw new Error('Merged correction exceeds step size budget')
       }
       const next = options.prepare(draft, proposal)
+      if (id === 'simulation') validateOffscreenAgendas(next.state, draft.state)
       const zones = proposal.mapPatch.localZones
       if (Array.isArray(zones) && zones.some(zone => !next.map.chartedZones?.some(plan => plan.id === object(zone).id))) {
         throw new Error('mapPatch.localZones must remain separate, inactive plans')
@@ -239,13 +240,16 @@ export async function runRebuildPipeline(options: PipelineOptions): Promise<Reco
     const prior = Object.fromEntries(keys.filter(key => view[key]).map(key => [key, view[key]]))
     const task = id === 'personal'
       ? `Reconstruct supported profiles, enduring memories, directional relationships, bonds, inventory and condition.`
-      : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. ${CAST_THOUGHTS_RULES} For other eligible NPCs record usual or last known whereabouts, using Unknown when unsupported. Mark inferred low-impact routines as simulated. For each faction record the deed and how it learned of it.\nValidated identities and anchors: ${JSON.stringify(sceneReference(view))}`
-    const prompt = `${CAST}\n${task}\nDo not create Ledger state or rewards.\n${ANALYZE_STATE_FORMAT}\n${ENVELOPE}\nOnly reconstruct statePatch keys: ${keys.join(', ')}. mapPatch must be empty.\nPrior scoped state: ${JSON.stringify(prior)}`
+      : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. ${CAST_THOUGHTS_RULES} ${CAST_AGENDA_RULES} Place eligible nonparticipants in offscreen_agendas, even if not yet introduced. For each faction record the deed and how it learned of it.\nValidated identities and anchors: ${JSON.stringify(sceneReference(view))}`
+    const holes = id === 'simulation' ? agendaBackfill(draft.state) : []
+    const backfill = holes.length ? `\nIncomplete off-screen records to finish: ${JSON.stringify(holes)}` : ''
+    const notes = id === 'simulation' ? offscreenNotesReference(projectOffscreenNotes(draft.state.sections.offscreen_agendas).notes) : ''
+    const prompt = `${CAST}\n${task}${backfill}\nDo not create Ledger state or rewards.\n${ANALYZE_STATE_FORMAT}\n${ENVELOPE}\nOnly reconstruct statePatch keys: ${keys.join(', ')}. mapPatch must be empty.\nPrior scoped state: ${JSON.stringify(prior)}${notes}`
     await step(id, prompt, {part: 'statePatch', keys})
   }
   draft = {...draft, state:onscreenThoughts(draft.state, options.playerName)}
   const atlas = {maps: draft.map.maps, chartedZones: draft.map.chartedZones?.map(({id, name}) => ({id, name}))}
-  const mapPrompt = `Create the private GM map. Preserve named hubs, confirmed routes and stable IDs at local, region and world scale. Chart lore-supported districts and ordinary connections with basis:"charted". Build a connected playable active floor plan and up to three relevant inactive plans in localZones, including the known home when applicable. Inactive plans have no player or current tile. Charting never proves visits, access, secret rooms or private knowledge. Use confirmed, last_known or simulated NPC pins at the most precise supported scale. Unknown whereabouts get no pin.\n${ANALYZE_MAP_FORMAT}\n${ENVELOPE}\nOnly mapPatch keys: ${MAP_KEYS.join(', ')}. Omit movePins. statePatch must be empty.\nValidated identities and anchors: ${JSON.stringify(sceneReference(projectAnalyzeState(draft.state)))}\nSaved atlas: ${JSON.stringify(atlas)}`
+  const mapPrompt = `Create the private GM map. Preserve named hubs, confirmed routes and stable IDs at local, region and world scale. Chart lore-supported districts and ordinary connections with basis:"charted". Build a connected playable active floor plan and up to three relevant inactive plans in localZones, including the known home when applicable. Inactive plans have no player or current tile. Charting never proves visits, access, secret rooms or private knowledge. ${CAST_PIN_RULES}\n${ANALYZE_MAP_FORMAT}\n${ENVELOPE}\nOnly mapPatch keys: ${MAP_KEYS.join(', ')}. Omit movePins. statePatch must be empty.\nValidated identities and anchors: ${JSON.stringify(sceneReference(projectAnalyzeState(draft.state)))}\nSaved atlas: ${JSON.stringify(atlas)}`
   await step('map', mapPrompt, {part: 'mapPatch', keys: MAP_KEYS})
   if (options.ledgerStage) {
     await step('ledger', `${options.ledgerStage.prompt}\n\nEstablished Ledger source:\n${options.ledgerStage.source}`)

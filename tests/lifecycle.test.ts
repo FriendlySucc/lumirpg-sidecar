@@ -649,7 +649,7 @@ describe('LumiAtlas frontend host lifecycle', () => {
         world: '<state:world><time>Midnight</time><weather>Rain</weather></state:world>',
         onscreen: '<state:onscreen><ent_on><name>Jessie</name><agenda>Waiting</agenda></ent_on></state:onscreen>',
         thoughts: '<state:thoughts><ent_think><name>Jessie</name><tQ1>A private thought</tQ1></ent_think></state:thoughts>',
-        offscreen_agendas: '<state:offscreen_agendas><ent_off><name>Fox</name><agenda>Secret errand</agenda></ent_off></state:offscreen_agendas>',
+        offscreen_agendas: '<state:offscreen_agendas><ent_off><name>Fox</name><loc>Simulated: North quay workshop</loc><agenda>Now: Inspect the winch.\nNext: Test the brake.</agenda><why>Now: The brake slipped last shift.\nNext: Clear the ferry for departure.</why></ent_off></state:offscreen_agendas>',
         entity_state: '<state:entity_state><ent_col><name>Fox</name><look>Silver coat</look></ent_col></state:entity_state>',
         entityMem: '<state:entityMem><ent_mem><name>Fox</name><mem>Remembers rain</mem></ent_mem></state:entityMem>',
         pair: '<state:pair><pair><names>Fox and Jessie</names><mode>Wary</mode></pair></state:pair>',
@@ -681,8 +681,16 @@ describe('LumiAtlas frontend host lifecycle', () => {
     show('offscreen_agendas')
     const cardHead = stateContent.querySelector('.la-card-head') as HTMLElement
     expect(cardHead).not.toBeNull()
+    expect(stateContent.textContent).not.toContain('Inspect the winch')
     cardHead.click()
-    expect(stateContent.textContent).toContain('Secret errand')
+    expect(stateContent.textContent).toContain('Simulated: North quay workshop')
+    expect(Array.from(stateContent.querySelectorAll('.la-agenda-list li'), li => li.textContent)).toEqual([
+      'Now: Inspect the winch.Why: The brake slipped last shift.',
+      'Next: Test the brake.Why: Clear the ferry for departure.',
+    ])
+    expect(stateContent.textContent).not.toContain('needs simulation')
+    ;(stateContent.querySelector('.la-card-head') as HTMLElement).click()
+    expect(stateContent.textContent).not.toContain('Inspect the winch')
     // Expand the memory card to verify memory content
     show('entityMem')
     const memCardHead = stateContent.querySelector('.la-card-head') as HTMLElement
