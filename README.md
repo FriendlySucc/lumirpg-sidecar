@@ -52,7 +52,7 @@ simulation after every reply.
   Atlas to reconstruct the whole inventory as individual records from the story.
 - **State browser**: three dropdowns select the map or grouped state views.
   State is rendered as inert text. Ledger content appears only after an
-  unambiguous `REVEALED` activation.
+  unambiguous `REVEALED` activation. Open **Ledger** from the character HUD or Full Atlas to view level, EXP, pools, attributes, abilities and quests. **This turn** keeps recorded changes, notices and checks separate from persistent totals. The menu reads the saved Ledger locally.
 - **Interactive map canvas**: pan, zoom, choose current/archived zones, toggle
   pins/roads/labels, and inspect tiles, occupants and routes.
 - **Direct Atlas edits**: open Settings → Ask Atlas to make a change to request a correction to the current chat's saved state or maps. Use this after the latest reply has been analyzed. The background model applies a validated patch without sending a chat message or advancing the turn counter. This cannot edit the Ledger, preset, or transcript. A later Rebuild can replace corrections that aren't in the story.

@@ -1866,11 +1866,277 @@ function renderStateSection(opts) {
   }
 }
 
+// src/ledger-menu.ts
+var empty = "∅";
+var menuId = 0;
+function el3(tag, style, text) {
+  const result = document.createElement(tag);
+  result.className = `la-gr-${style}`;
+  if (text !== undefined)
+    result.textContent = text;
+  return result;
+}
+function key(node) {
+  return node.localName.toLowerCase();
+}
+function label2(name) {
+  return name.replace(/[_-]/g, " ").replace(/^./, (c) => c.toUpperCase());
+}
+function text(node) {
+  return node.textContent?.trim() || empty;
+}
+function parts(node) {
+  return Array.from(node.childNodes).filter((n) => n.nodeType === 1 || (n.nodeType === 3 || n.nodeType === 4) && n.textContent?.trim());
+}
+function pair(name, value) {
+  const row = el3("div", "pair");
+  row.append(el3("dt", "key", name));
+  const dd = el3("dd", "value");
+  dd.append(value);
+  row.append(dd);
+  return row;
+}
+function content(node) {
+  if (!node.childElementCount && !node.attributes.length)
+    return el3("div", "prose", text(node));
+  const box = el3("dl", "record");
+  for (const attr of Array.from(node.attributes))
+    box.append(pair(label2(attr.name), attr.value || empty));
+  for (const part of parts(node)) {
+    if (part.nodeType === 1) {
+      const child = part;
+      box.append(pair(label2(child.localName), content(child)));
+    } else
+      box.append(pair("Text", text(part)));
+  }
+  return box;
+}
+function fields(nodes, names) {
+  const values = new Map;
+  const extra = [];
+  function add(name, value) {
+    const known = names.find((n) => n.toLowerCase() === name.toLowerCase());
+    if (known && !values.has(known))
+      values.set(known, value);
+    else
+      extra.push({ name: known || label2(name), value });
+  }
+  for (const node of nodes) {
+    for (const attr of Array.from(node.attributes))
+      add(attr.name, attr.value || empty);
+    for (const part of parts(node)) {
+      if (part.nodeType === 1) {
+        const child = part;
+        add(child.localName, child.childElementCount || child.attributes.length ? content(child) : text(child));
+        continue;
+      }
+      for (const token of text(part).split(/\s*[|;\n]\s*(?=[\w -]+\s*[:=]|Level\s+\d)/i)) {
+        const match = /^([\w -]+?)\s*[:=]\s*([\s\S]*)$/.exec(token) || /^(Level)\s+(\d[\s\S]*)$/i.exec(token);
+        if (match)
+          add(match[1].trim(), match[2].trim() || empty);
+        else if (token.trim() && token.trim() !== empty)
+          extra.push({ name: label2(node.localName), value: token.trim() });
+      }
+    }
+  }
+  return { values, extra };
+}
+function metric(name, value, style = "metric") {
+  const item = el3("div", style);
+  item.append(el3("span", "key", name));
+  const number = el3("div", "number");
+  number.append(value);
+  item.append(number);
+  if (typeof value === "string" && ["EXP", "HP", "MP", "STM"].includes(name)) {
+    const ratio = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/.exec(value);
+    if (ratio && Number.isFinite(+ratio[2]) && +ratio[2] > 0 && +ratio[1] <= +ratio[2]) {
+      const bar = el3("progress", "bar");
+      bar.setAttribute("aria-label", name);
+      bar.max = +ratio[2];
+      bar.value = +ratio[1];
+      item.append(bar);
+    }
+  }
+  return item;
+}
+function renderLedgerMenu(root) {
+  const menu = el3("section", "menu");
+  menu.setAttribute("aria-label", "Ledger");
+  const entries = Array.from(root.children).flatMap((node) => key(node) === "ledger_status" ? Array.from(node.children) : [node]);
+  const remaining = new Set(entries);
+  function take(name) {
+    const found = entries.filter((node) => key(node) === name);
+    found.forEach((node) => remaining.delete(node));
+    return found;
+  }
+  function section(title, nodes, disclosure = false) {
+    const box = disclosure ? el3("details", "disclosure") : el3("section", "section");
+    box.append(disclosure ? el3("summary", "title", title) : el3("h3", "title", title));
+    for (const node of nodes)
+      box.append(content(node));
+    if (!nodes.length)
+      box.append(el3("div", "prose", empty));
+    return box;
+  }
+  function stats(title, name, labels, style) {
+    const box = el3("section", "section");
+    box.append(el3("h3", "title", title));
+    const grid = el3("div", style);
+    const { values, extra } = fields(take(name), labels);
+    for (const k of labels)
+      grid.append(metric(k, values.get(k) ?? empty));
+    box.append(grid);
+    if (extra.length)
+      box.append(extraList(extra));
+    return box;
+  }
+  function extraList(items) {
+    const list = el3("dl", "record");
+    for (const { name, value } of items)
+      list.append(pair(name, value));
+    return list;
+  }
+  const identity = fields(take("identity"), ["Host", "Race", "Class"]);
+  const progression = fields(take("progression"), ["Level", "EXP", "SC"]);
+  const header = el3("header", "header");
+  const profile = el3("div", "profile");
+  const host = el3("h2", "host");
+  host.append(identity.values.get("Host") ?? empty);
+  profile.append(el3("span", "key", "Host"), host, extraList(["Race", "Class"].map((name) => ({ name, value: identity.values.get(name) ?? empty }))));
+  header.append(metric("Level", progression.values.get("Level") ?? empty, "medallion"), profile);
+  const totals = el3("div", "totals");
+  for (const k of ["EXP", "SC"])
+    totals.append(metric(k, progression.values.get(k) ?? empty));
+  header.append(totals);
+  menu.append(header);
+  const nav = el3("div", "nav");
+  nav.setAttribute("role", "tablist");
+  nav.setAttribute("aria-label", "Ledger pages");
+  menu.append(nav);
+  const id = `la-gr-${++menuId}`;
+  const buttons = [];
+  const panels = [];
+  function select(index) {
+    buttons.forEach((button, i) => {
+      button.setAttribute("aria-selected", String(index === i));
+      button.tabIndex = i === index ? 0 : -1;
+      panels[i].hidden = i !== index;
+    });
+  }
+  for (const title of ["Overview", "Abilities", "Quests", "This turn"]) {
+    const i = buttons.length;
+    const button = el3("button", "tab", title);
+    button.type = "button";
+    button.setAttribute("role", "tab");
+    button.id = `${id}-tab-${i}`;
+    const panel = el3("div", "panel");
+    panel.id = `${id}-panel-${i}`;
+    panel.tabIndex = 0;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", button.id);
+    button.setAttribute("aria-controls", panel.id);
+    button.addEventListener("click", () => select(i));
+    button.addEventListener("keydown", (event) => {
+      const last = buttons.length - 1;
+      const target = { ArrowLeft: i === 0 ? last : i - 1, ArrowRight: i === last ? 0 : i + 1, Home: 0, End: last }[event.key];
+      if (typeof target !== "number")
+        return;
+      event.preventDefault();
+      select(target);
+      buttons[target].focus();
+    });
+    buttons.push(button);
+    panels.push(panel);
+    nav.append(button);
+    menu.append(panel);
+  }
+  const [overview, abilities, quests, turn] = panels;
+  overview.append(stats("Resources", "pools", ["HP", "MP", "STM"], "resources"), stats("Attributes", "attributes", ["STR", "DEX", "INT", "VIT", "LCK", "CHR"], "attributes"));
+  for (const [title, name] of [["Reputation", "reputation"], ["Equipment effects", "equipment_effects"], ["Class progress", "class_evidence"]])
+    overview.append(section(title, take(name)));
+  const awakening = el3("details", "disclosure");
+  awakening.append(el3("summary", "title", "Awakening"));
+  for (const name of ["activation", "awakening_evidence", "reveal_event"])
+    awakening.append(section(label2(name), take(name)));
+  overview.append(awakening);
+  abilities.append(section("Skills", take("skills")), section("Feats", take("feats")));
+  quests.append(section("Quests", take("quests")));
+  turn.append(section("Transactions", take("transactions")), section("Notifications", take("notifications")), section("Checks", take("checks"), true));
+  const other = [...identity.extra, ...progression.extra];
+  for (const part of parts(root))
+    if (part.nodeType !== 1)
+      other.push({ name: "Ledger", value: text(part) });
+  for (const node of remaining)
+    other.push({ name: label2(node.localName), value: content(node) });
+  for (const status of Array.from(root.children).filter((node) => key(node) === "ledger_status")) {
+    for (const attr of Array.from(status.attributes))
+      other.push({ name: label2(attr.name), value: attr.value || empty });
+    for (const part of parts(status))
+      if (part.nodeType !== 1)
+        other.push({ name: "Ledger status", value: text(part) });
+  }
+  if (other.length)
+    overview.append(extraList(other));
+  select(0);
+  return menu;
+}
+var ledgerMenuCss = `
+.la-gr-menu {
+  --la-gr-foil: #eed3a4; --la-gr-lilac: #efe3f5; --la-gr-muted: #c3aeca; --la-gr-line: #77596f;
+  container: la-gr-ledger / inline-size; min-width: 0; max-width: 100%; isolation: isolate;
+  font: calc(14px * var(--lumiverse-font-scale, 1))/1.48 var(--lumiverse-font-family, system-ui, sans-serif);
+  color: var(--la-gr-lilac); background: linear-gradient(115deg,#302034,#201523 75%); border: 1px solid #826977;
+  border-radius: .65em; box-shadow: inset 0 0 0 3px #241926, 0 .4em 1.3em #140c192e; overflow-wrap: anywhere;
+}
+.la-gr-menu *, .la-gr-menu *::before { box-sizing: border-box; min-width: 0; }
+.la-gr-header { display: grid; grid-template-columns: minmax(4.4em,auto) minmax(0,1fr); align-items: center; gap: .8em 1.1em; padding: 1.1em; background: radial-gradient(ellipse at top left,#66445594,transparent 65%); border-bottom: 3px double #9a7e7c; }
+.la-gr-medallion { align-self: start; max-width: 9em; border: 3px double #bfa483; border-radius: 45% 45% 48% 48%; text-align: center; padding: .65em .5em; color: var(--la-gr-foil); background: linear-gradient(145deg,#624c50,#332338 48%,#513e47); box-shadow: 0 0 0 2px #2b1e2f,0 0 0 3px #8b7173; }
+.la-gr-medallion .la-gr-number { font: bold 1.6em/1.1 Georgia,serif; }
+.la-gr-host { margin: 0; color: var(--la-gr-foil); font: 600 1.65em/1.18 Georgia,serif; }
+.la-gr-key { color: var(--la-gr-muted); font-size: .84em; font-weight: 600; letter-spacing: .04em; }
+.la-gr-totals { grid-column: 1/-1; display: grid; grid-template-columns: 2fr 1fr; border-top: 1px solid var(--la-gr-line); }
+.la-gr-metric { padding: .55em .7em; }
+.la-gr-number { font-weight: 650; font-variant-numeric: tabular-nums; white-space: pre-wrap; }
+.la-gr-bar { display: block; width: 100%; height: .4em; margin-top: .45em; border: 0; border-radius: 1em; overflow: hidden; background: #1f1525; accent-color: var(--la-gr-ink,#dab58c); }
+.la-gr-bar::-webkit-progress-bar { background: #1f1525; } .la-gr-bar::-webkit-progress-value { background: var(--la-gr-ink,#dab58c); }
+.la-gr-nav { display: flex; flex-wrap: wrap; background: #251a2a; border-bottom: 1px solid var(--la-gr-line); }
+.la-gr-tab { flex: 1 1 auto; min-height: 2.9em; padding: .45em .65em; cursor: pointer; color: var(--la-gr-muted); font: inherit; border: 0; border-bottom: 2px solid transparent; background: transparent; }
+.la-gr-tab:hover { background: #473047; color: white; }
+.la-gr-tab[aria-selected=true] { color: var(--la-gr-foil); background: linear-gradient(0deg,#4e3545,transparent); border-bottom-color: #e7bb86; }
+.la-gr-menu :focus-visible { outline: 2px solid #f4d7aa; outline-offset: -2px; }
+.la-gr-panel { padding: .9em 1.1em 1.15em; }
+.la-gr-panel[hidden] { display: none; }
+.la-gr-section + .la-gr-section, .la-gr-disclosure, .la-gr-panel > .la-gr-record { margin-top: 1em; }
+.la-gr-title { margin: 0 0 .45em; color: var(--la-gr-foil); font: 600 1.12em/1.4 Georgia,serif; }
+.la-gr-section > .la-gr-title { display: flex; align-items: center; gap: .6em; }
+.la-gr-section > .la-gr-title::after { content: ''; height: 1px; flex: 1; background: linear-gradient(90deg,#866b73,transparent); }
+.la-gr-resources, .la-gr-attributes { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: .45em; }
+.la-gr-resources .la-gr-metric { --la-gr-ink: #e4a6ae; border: 1px solid #876977; border-top: 2px solid var(--la-gr-ink); background: linear-gradient(135deg,#493141,#2e2135); box-shadow: inset 0 0 0 2px #322437; }
+.la-gr-resources .la-gr-metric:nth-child(2) { --la-gr-ink: #bca6e1; } .la-gr-resources .la-gr-metric:nth-child(3) { --la-gr-ink: #c3cea2; }
+.la-gr-attributes .la-gr-metric { border-inline-start: 2px solid #987787; background: #412c413d; }
+.la-gr-prose,.la-gr-value { margin: 0; white-space: pre-wrap; }
+.la-gr-record { margin: .3em 0; }
+.la-gr-pair { display: grid; grid-template-columns: minmax(4em,25%) minmax(0,1fr); gap: .45em; padding-block: .13em; }
+.la-gr-value > .la-gr-record { margin: 0; padding-inline-start: .55em; border-inline-start: 1px solid #76576c; }
+.la-gr-disclosure { border-top: 1px dashed var(--la-gr-line); padding-top: .4em; }
+.la-gr-disclosure > summary { cursor: pointer; padding: .4em 0; margin: 0; }
+@container la-gr-ledger (min-width: 34em) {
+  .la-gr-header { grid-template-columns: auto minmax(0,1.4fr) minmax(0,1fr); }
+  .la-gr-totals { grid-column: auto; border: 0; border-inline-start: 1px solid var(--la-gr-line); }
+  .la-gr-attributes { grid-template-columns: repeat(6,minmax(0,1fr)); }
+}
+@container la-gr-ledger (max-width: 23em) {
+  .la-gr-header,.la-gr-panel { padding: .75em; } .la-gr-tab { flex-basis: 50%; }
+  .la-gr-value .la-gr-pair { display: block; } .la-gr-resources { gap: .25em; } .la-gr-metric { padding: .4em; }
+}
+`;
+
 // src/frontend.ts
 var SVG_NS = "http://www.w3.org/2000/svg";
 var ATLAS_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8Zm4.2-12.2-6.1 2.4-2.3 6 6.1-2.4 2.3-6Zm-4.2 5.4a1.2 1.2 0 1 1 1.2-1.2 1.2 1.2 0 0 1-1.2 1.2Z"/></svg>';
 var STYLES = `
 ${HEALTH_STYLES}
+${ledgerMenuCss}
 .la-root, .la-message-panel {
   --la-base: #201720;
   --la-surface: #2a1c29;
@@ -2400,7 +2666,7 @@ ${HEALTH_STYLES}
 /* ── Ledger ── */
 .la-ledger-body { padding: 6px 8px; }
 .la-ledger-empty { color: var(--la-muted); font-size: 0.92em; text-align: center; padding: 10px; }
-.la-ledger-content { font-size: 0.92em; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--la-soft); }
+
 
 @container (max-width: 28em) {
   .la-state-layout { flex-direction: column; }
@@ -2483,54 +2749,6 @@ function readInternalSnapshot(raw) {
   }
   return { sections, ledger: typeof value.ledger === "string" ? value.ledger : undefined };
 }
-function formatStateText(raw, omitLedger = false) {
-  const input = raw.trim();
-  if (!input || /<!\s*(?:DOCTYPE|ENTITY)/i.test(input))
-    return input;
-  try {
-    const parser = new window.DOMParser;
-    const parsed = parser.parseFromString(`<root xmlns:state="urn:lumi-atlas:state">${input}</root>`, "application/xml");
-    if (parsed.querySelector("parsererror"))
-      return input;
-    const lines = [];
-    const walk = (node, depth) => {
-      if (omitLedger && LEDGER_ELEMENT.test(node.tagName))
-        return;
-      const label = node.tagName.replace(/^state:/, "").replace(/_/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2");
-      const children = Array.from(node.children);
-      const indent = "  ".repeat(depth);
-      if (!children.length) {
-        const text = node.textContent?.trim();
-        if (text)
-          lines.push(`${indent}${label}: ${text}`);
-        return;
-      }
-      lines.push(`${indent}${label}:`);
-      for (const child of children)
-        walk(child, depth + 1);
-    };
-    const root = parsed.documentElement;
-    const elements = Array.from(root.children);
-    if (!elements.length)
-      return root.textContent?.trim() ?? input;
-    for (const node of elements) {
-      if (omitLedger && LEDGER_ELEMENT.test(node.tagName))
-        continue;
-      if (node.tagName.startsWith("state:")) {
-        for (const child of Array.from(node.children))
-          walk(child, 0);
-        if (!node.children.length && node.textContent?.trim())
-          lines.push(node.textContent.trim());
-      } else {
-        walk(node, 0);
-      }
-    }
-    return lines.join(`
-`) || "";
-  } catch {
-    return input;
-  }
-}
 function revealedLedger(raw) {
   if (!raw?.trim() || /<!\s*(?:DOCTYPE|ENTITY)/i.test(raw))
     return null;
@@ -2547,14 +2765,14 @@ function revealedLedger(raw) {
     if (ledger.getElementsByTagName("details").length)
       return null;
     const activations = Array.from(ledger.getElementsByTagName("activation"));
-    if (activations.length !== 1 || activations[0].children.length || activations[0].textContent?.trim() !== "REVEALED")
+    if (activations.length !== 1 || activations[0].parentElement !== ledger || activations[0].children.length || activations[0].textContent?.trim() !== "REVEALED")
       return null;
-    return formatStateText(raw);
+    return ledger;
   } catch {
     return null;
   }
 }
-function el3(tag, className, text) {
+function el4(tag, className, text) {
   const node = document.createElement(tag);
   if (className)
     node.className = className;
@@ -2698,179 +2916,179 @@ function setup(ctx) {
     cameraScaleKey: "",
     destroyed: false
   };
-  const root = el3("div", "la-root");
-  const header = el3("div", "la-header");
-  const titleGroup = el3("div", "la-title-group");
-  const locationEl = el3("div", "la-location", "LumiAtlas");
-  const subtitleEl = el3("div", "la-subtitle", "Loading…");
+  const root = el4("div", "la-root");
+  const header = el4("div", "la-header");
+  const titleGroup = el4("div", "la-title-group");
+  const locationEl = el4("div", "la-location", "LumiAtlas");
+  const subtitleEl = el4("div", "la-subtitle", "Loading…");
   titleGroup.append(locationEl, subtitleEl);
-  const actions = el3("div", "la-actions");
-  const analyzeBtn = el3("button", "la-btn la-btn-primary", "Analyze");
-  const rebuildBtn = el3("button", "la-btn", "Rebuild");
-  const cancelBtn = el3("button", "la-btn la-btn-danger", "Cancel");
+  const actions = el4("div", "la-actions");
+  const analyzeBtn = el4("button", "la-btn la-btn-primary", "Analyze");
+  const rebuildBtn = el4("button", "la-btn", "Rebuild");
+  const cancelBtn = el4("button", "la-btn la-btn-danger", "Cancel");
   cancelBtn.hidden = true;
-  const settingsBtn = el3("button", "la-btn", "Settings");
+  const settingsBtn = el4("button", "la-btn", "Settings");
   settingsBtn.type = "button";
   actions.append(analyzeBtn, rebuildBtn, cancelBtn);
   if (!messageMount)
     actions.append(settingsBtn);
   header.append(titleGroup, actions);
-  const settingsBox = el3("div", "la-settings");
+  const settingsBox = el4("div", "la-settings");
   settingsBox.hidden = true;
-  const connField = el3("label", "la-field", "Background Model · Updates");
-  const connSelect = el3("select", "la-select");
+  const connField = el4("label", "la-field", "Background Model · Updates");
+  const connSelect = el4("select", "la-select");
   connField.append(connSelect);
-  const rebuildConnField = el3("label", "la-field", "Background Model · Rebuild & first build");
-  const rebuildConnSelect = el3("select", "la-select");
+  const rebuildConnField = el4("label", "la-field", "Background Model · Rebuild & first build");
+  const rebuildConnSelect = el4("select", "la-select");
   rebuildConnField.append(rebuildConnSelect);
-  const toggles = el3("div", "la-toggles");
-  const enabledLabel = el3("label", "la-check");
-  const enabledInput = el3("input");
+  const toggles = el4("div", "la-toggles");
+  const enabledLabel = el4("label", "la-check");
+  const enabledInput = el4("input");
   enabledInput.type = "checkbox";
   enabledLabel.append(enabledInput, document.createTextNode("Enable"));
-  const autoLabel = el3("label", "la-check");
-  const autoInput = el3("input");
+  const autoLabel = el4("label", "la-check");
+  const autoInput = el4("input");
   autoInput.type = "checkbox";
   autoLabel.append(autoInput, document.createTextNode("Auto-update"));
-  const reasoningLabel = el3("label", "la-check");
-  const reasoningInput = el3("input");
+  const reasoningLabel = el4("label", "la-check");
+  const reasoningInput = el4("input");
   reasoningInput.type = "checkbox";
   reasoningLabel.append(reasoningInput, document.createTextNode("Thinking"));
-  const refreshBtn = el3("button", "la-btn", "Reload");
+  const refreshBtn = el4("button", "la-btn", "Reload");
   toggles.append(enabledLabel, autoLabel, reasoningLabel, refreshBtn);
-  const editForm = el3("form", "la-edit-form");
-  const editLabel = el3("label", "la-field", "Ask Atlas to make a change");
-  const editInput = el3("textarea");
+  const editForm = el4("form", "la-edit-form");
+  const editLabel = el4("label", "la-field", "Ask Atlas to make a change");
+  const editInput = el4("textarea");
   editInput.rows = 3;
   editInput.maxLength = 4000;
   editInput.placeholder = "Correct my position to the east door.";
   editLabel.append(editInput);
-  const editBtn = el3("button", "la-btn la-btn-primary", "Apply Atlas edit");
+  const editBtn = el4("button", "la-btn la-btn-primary", "Apply Atlas edit");
   editBtn.type = "submit";
-  const editHelp = el3("div", "la-subtitle", "Edits this chat’s saved Atlas using the background model. Does not send a chat message.");
+  const editHelp = el4("div", "la-subtitle", "Edits this chat’s saved Atlas using the background model. Does not send a chat message.");
   editForm.append(editLabel, editHelp, editBtn);
   settingsBox.append(connField, rebuildConnField, toggles, editForm);
-  const errorBanner = el3("div", "la-banner la-banner-error");
+  const errorBanner = el4("div", "la-banner la-banner-error");
   errorBanner.hidden = true;
-  const staleBanner = el3("div", "la-banner la-banner-stale");
+  const staleBanner = el4("div", "la-banner la-banner-stale");
   staleBanner.hidden = true;
-  const thinkingBox = el3("div", "la-thinking");
+  const thinkingBox = el4("div", "la-thinking");
   thinkingBox.hidden = true;
-  const thinkingHead = el3("div", "la-thinking-head");
-  const thinkingTitle = el3("div", "la-thinking-title");
-  const thinkingDot = el3("span", "la-thinking-dot la-pulse");
-  const thinkingLabel = el3("span", undefined, "Model thinking…");
+  const thinkingHead = el4("div", "la-thinking-head");
+  const thinkingTitle = el4("div", "la-thinking-title");
+  const thinkingDot = el4("span", "la-thinking-dot la-pulse");
+  const thinkingLabel = el4("span", undefined, "Model thinking…");
   thinkingTitle.append(thinkingDot, thinkingLabel);
-  const thinkingMeta = el3("span", "la-thinking-meta", "");
+  const thinkingMeta = el4("span", "la-thinking-meta", "");
   thinkingHead.append(thinkingTitle, thinkingMeta);
-  const thinkingBody = el3("pre", "la-thinking-body", "");
+  const thinkingBody = el4("pre", "la-thinking-body", "");
   thinkingBox.append(thinkingHead, thinkingBody);
-  const browser = el3("div", "la-browser");
-  const mapSection = el3("div", "la-section la-map-section");
-  const mapHead = el3("div", "la-section-head");
-  const mapTitle = el3("div", "la-section-title");
-  mapTitle.append(el3("span", "la-section-icon", "\uD83D\uDDFA"), el3("span", undefined, "Map"));
+  const browser = el4("div", "la-browser");
+  const mapSection = el4("div", "la-section la-map-section");
+  const mapHead = el4("div", "la-section-head");
+  const mapTitle = el4("div", "la-section-title");
+  mapTitle.append(el4("span", "la-section-icon", "\uD83D\uDDFA"), el4("span", undefined, "Map"));
   mapHead.append(mapTitle);
-  const mapControls = el3("div", "la-map-controls");
-  const scaleField = el3("label", "la-field", "Scale");
-  const scaleSelect = el3("select", "la-select");
+  const mapControls = el4("div", "la-map-controls");
+  const scaleField = el4("label", "la-field", "Scale");
+  const scaleSelect = el4("select", "la-select");
   scaleSelect.setAttribute("aria-label", "Map scale");
   for (const [value, label] of [["local", "Local"], ["region", "Region"], ["world", "World"]]) {
-    const opt = el3("option", undefined, label);
+    const opt = el4("option", undefined, label);
     opt.value = value;
     scaleSelect.append(opt);
   }
   scaleField.append(scaleSelect);
-  const zoneField = el3("label", "la-field", "Zone");
-  const zoneSelect = el3("select", "la-select");
+  const zoneField = el4("label", "la-field", "Zone");
+  const zoneSelect = el4("select", "la-select");
   zoneSelect.setAttribute("aria-label", "Zone map");
   zoneField.append(zoneSelect);
   mapControls.append(scaleField, zoneField);
-  const canvasWrap = el3("div", "la-canvas-wrap");
+  const canvasWrap = el4("div", "la-canvas-wrap");
   const svg = svgEl("svg", { class: "la-svg", viewBox: "-50 -50 100 100", preserveAspectRatio: "xMidYMid meet" });
-  const hudBadge = el3("div", "la-hud-badge", "Local");
-  const hudCorner = el3("div", "la-hud-corner");
-  const zoomInBtn = el3("button", "la-btn la-btn-icon", "+");
+  const hudBadge = el4("div", "la-hud-badge", "Local");
+  const hudCorner = el4("div", "la-hud-corner");
+  const zoomInBtn = el4("button", "la-btn la-btn-icon", "+");
   zoomInBtn.title = "Zoom in";
-  const zoomOutBtn = el3("button", "la-btn la-btn-icon", "−");
+  const zoomOutBtn = el4("button", "la-btn la-btn-icon", "−");
   zoomOutBtn.title = "Zoom out";
-  const fitBtn = el3("button", "la-btn la-btn-icon", "Fit");
+  const fitBtn = el4("button", "la-btn la-btn-icon", "Fit");
   fitBtn.title = "Fit map";
   hudCorner.append(zoomOutBtn, zoomInBtn, fitBtn);
-  const floorBar = el3("div", "la-hud-floors");
+  const floorBar = el4("div", "la-hud-floors");
   floorBar.setAttribute("aria-label", "Map floors");
-  const emptyOverlay = el3("div", "la-empty-overlay");
-  const floorSelect = el3("select", "la-select la-floor-select");
+  const emptyOverlay = el4("div", "la-empty-overlay");
+  const floorSelect = el4("select", "la-select la-floor-select");
   floorSelect.setAttribute("aria-label", "Map floor");
   floorSelect.hidden = true;
-  const mapHud = el3("div", "la-map-hud");
+  const mapHud = el4("div", "la-map-hud");
   mapHud.append(floorBar, floorSelect, hudCorner);
   canvasWrap.append(svg, hudBadge, mapHud, emptyOverlay);
-  const mapToolbar = el3("div", "la-map-toolbar");
-  const pinsToggle = el3("button", "la-btn la-btn-active", "Pins");
-  const roadsToggle = el3("button", "la-btn la-btn-active", "Roads");
-  const labelsToggle = el3("button", "la-btn la-btn-active", "Labels");
+  const mapToolbar = el4("div", "la-map-toolbar");
+  const pinsToggle = el4("button", "la-btn la-btn-active", "Pins");
+  const roadsToggle = el4("button", "la-btn la-btn-active", "Roads");
+  const labelsToggle = el4("button", "la-btn la-btn-active", "Labels");
   mapToolbar.append(pinsToggle, roadsToggle, labelsToggle);
-  const inspector = el3("div", "la-inspector");
-  const mapBody = el3("div", "la-section-body");
+  const inspector = el4("div", "la-inspector");
+  const mapBody = el4("div", "la-section-body");
   mapBody.append(mapControls, canvasWrap, mapToolbar, inspector);
   mapSection.append(mapHead, mapBody);
-  const statesSection = el3("div", "la-section la-states-section");
-  const statesHead = el3("div", "la-section-head");
-  const statesTitle = el3("div", "la-section-title");
-  statesTitle.append(el3("span", "la-section-icon", "\uD83D\uDCCA"), el3("span", undefined, "Internal States"));
+  const statesSection = el4("div", "la-section la-states-section");
+  const statesHead = el4("div", "la-section-head");
+  const statesTitle = el4("div", "la-section-title");
+  statesTitle.append(el4("span", "la-section-icon", "\uD83D\uDCCA"), el4("span", undefined, "Internal States"));
   statesHead.append(statesTitle);
-  const statusBar = el3("div", "la-status-bar");
-  const stateLayout = el3("div", "la-state-layout");
-  const sidebar = el3("div", "la-sidebar");
-  const stateContent = el3("div", "la-state-content");
+  const statusBar = el4("div", "la-status-bar");
+  const stateLayout = el4("div", "la-state-layout");
+  const sidebar = el4("div", "la-sidebar");
+  const stateContent = el4("div", "la-state-content");
   for (const category of CATEGORIES) {
     const sections = STATE_SECTIONS.filter((s) => s.category === category);
     if (!sections.length)
       continue;
-    sidebar.append(el3("div", "la-sidebar-category", category));
+    sidebar.append(el4("div", "la-sidebar-category", category));
     for (const section of sections) {
-      const item = el3("div", "la-sidebar-item");
+      const item = el4("div", "la-sidebar-item");
       item.setAttribute("data-section", section.id);
-      const icon = el3("span", "la-sidebar-icon", section.icon);
+      const icon = el4("span", "la-sidebar-icon", section.icon);
       icon.style.color = section.color;
-      item.append(icon, el3("span", undefined, section.label));
+      item.append(icon, el4("span", undefined, section.label));
       sidebar.append(item);
     }
   }
   if (!messageMount)
     stateLayout.append(sidebar);
   stateLayout.append(stateContent);
-  const statesBody = el3("div", "la-section-body");
+  const statesBody = el4("div", "la-section-body");
   statesBody.append(statusBar, stateLayout);
   statesSection.append(statesHead, statesBody);
-  const ledgerSection = el3("div", "la-section");
-  const ledgerHead = el3("div", "la-section-head");
-  const ledgerTitle = el3("div", "la-section-title");
-  ledgerTitle.append(el3("span", "la-section-icon", "\uD83D\uDCD2"), el3("span", undefined, "Ledger"));
+  const ledgerSection = el4("div", "la-section");
+  const ledgerHead = el4("div", "la-section-head");
+  const ledgerTitle = el4("div", "la-section-title");
+  ledgerTitle.append(el4("span", "la-section-icon", "\uD83D\uDCD2"), el4("span", undefined, "Ledger"));
   ledgerHead.append(ledgerTitle);
-  const ledgerBody = el3("div", "la-section-body la-ledger-body");
+  const ledgerBody = el4("div", "la-section-body la-ledger-body");
   ledgerSection.append(ledgerHead, ledgerBody);
-  const healthSection = el3("section", "la-section la-health");
-  healthSection.append(el3("div", "la-section-head", "♥ Health & Conditions"));
-  const healthBody = el3("div", "la-health-body");
+  const healthSection = el4("section", "la-section la-health");
+  healthSection.append(el4("div", "la-section-head", "♥ Health & Conditions"));
+  const healthBody = el4("div", "la-health-body");
   healthSection.append(healthBody);
   browser.append(mapSection, statesSection, ledgerSection);
   if (messageMount)
     browser.append(healthSection);
-  const content = messageMount ? el3("div", "la-inline-content") : root;
-  const viewControls = el3("div", "la-view-controls");
-  const navigation = el3("nav", "la-section-grid");
+  const content = messageMount ? el4("div", "la-inline-content") : root;
+  const viewControls = el4("div", "la-view-controls");
+  const navigation = el4("nav", "la-section-grid");
   navigation.setAttribute("aria-label", "Atlas sections");
   const views = { map: mapSection, states: statesSection, ledger: ledgerSection, health: healthSection };
   let quickMode = false;
   let selectedView = "map";
   const viewButtons = new Map;
-  const sectionPicker = el3("select", "la-select");
+  const sectionPicker = el4("select", "la-select");
   sectionPicker.setAttribute("aria-label", "Atlas section");
-  const pickerField = el3("label", "la-field la-section-field", "Section");
+  const pickerField = el4("label", "la-field la-section-field", "Section");
   pickerField.append(sectionPicker);
-  const pickerRow = el3("div", "la-view-picker-row");
+  const pickerRow = el4("div", "la-view-picker-row");
   const sectionOptions = new Map;
   if (messageMount) {
     const choices = [
@@ -2881,17 +3099,17 @@ function setup(ctx) {
     ];
     for (const choice of choices) {
       const { id, label, icon } = choice;
-      const button = el3("button", "la-btn la-section-pick");
+      const button = el4("button", "la-btn la-section-pick");
       button.type = "button";
       button.dataset.view = id;
       if ("category" in choice)
         button.dataset.stateTone = stateTone(choice);
-      const glyph = el3("span", "la-section-glyph", icon);
+      const glyph = el4("span", "la-section-glyph", icon);
       glyph.setAttribute("aria-hidden", "true");
-      button.append(glyph, el3("span", undefined, label));
+      button.append(glyph, el4("span", undefined, label));
       navigation.append(button);
       viewButtons.set(id, button);
-      const option = el3("option", undefined, label);
+      const option = el4("option", undefined, label);
       option.value = id;
       sectionOptions.set(id, option);
       if (id !== "ledger")
@@ -2901,7 +3119,7 @@ function setup(ctx) {
     viewControls.append(pickerRow, navigation, mapControls);
     root.append(viewControls, content);
   }
-  const settingsMenu = el3("section", "la-settings-menu");
+  const settingsMenu = el4("section", "la-settings-menu");
   if (messageMount) {
     settingsMenu.setAttribute("aria-label", "LumiAtlas settings");
     settingsBtn.setAttribute("aria-label", "Atlas settings");
@@ -2914,29 +3132,29 @@ function setup(ctx) {
   }
   content.append(errorBanner, staleBanner, thinkingBox, browser);
   let inline;
-  const quick = el3("section", "la-quick");
+  const quick = el4("section", "la-quick");
   quick.setAttribute("aria-label", "Atlas quick status");
-  const hudHead = el3("div", "la-hud-header");
-  const hudCrest = el3("span", "la-hud-crest", "✧");
+  const hudHead = el4("div", "la-hud-header");
+  const hudCrest = el4("span", "la-hud-crest", "✧");
   hudCrest.setAttribute("aria-hidden", "true");
-  const hudIdentity = el3("div", "la-hud-identity");
-  const hudName = el3("strong", undefined, "Character Status");
-  const hudSync = el3("span", "la-hud-sync");
+  const hudIdentity = el4("div", "la-hud-identity");
+  const hudName = el4("strong", undefined, "Character Status");
+  const hudSync = el4("span", "la-hud-sync");
   hudIdentity.append(hudName, hudSync);
-  hudHead.append(hudCrest, hudIdentity, el3("span", "la-hud-brand", "LumiAtlas"));
-  const hudPanels = el3("div", "la-hud-panels");
-  const hudHealth = el3("div", "la-hud-panel");
-  const hudCondition = el3("strong", "la-hud-condition");
-  const hudResources = el3("div", "la-hud-resources");
-  const hudConditionRow = el3("div", "la-hud-condition-row");
-  hudConditionRow.append(el3("span", "la-hud-label", "Condition"), hudCondition);
+  hudHead.append(hudCrest, hudIdentity, el4("span", "la-hud-brand", "LumiAtlas"));
+  const hudPanels = el4("div", "la-hud-panels");
+  const hudHealth = el4("div", "la-hud-panel");
+  const hudCondition = el4("strong", "la-hud-condition");
+  const hudResources = el4("div", "la-hud-resources");
+  const hudConditionRow = el4("div", "la-hud-condition-row");
+  hudConditionRow.append(el4("span", "la-hud-label", "Condition"), hudCondition);
   hudHealth.append(hudConditionRow, hudResources);
-  const hudLocation = el3("section", "la-hud-panel");
+  const hudLocation = el4("section", "la-hud-panel");
   hudLocation.setAttribute("aria-label", "World status");
-  const hudWorld = el3("dl", "la-hud-world-fields");
-  const hudScene = el3("details", "la-hud-scene");
-  const hudSceneFields = el3("dl", "la-hud-world-fields");
-  hudScene.append(el3("summary", undefined, "Scene details"), hudSceneFields);
+  const hudWorld = el4("dl", "la-hud-world-fields");
+  const hudScene = el4("details", "la-hud-scene");
+  const hudSceneFields = el4("dl", "la-hud-world-fields");
+  hudScene.append(el4("summary", undefined, "Scene details"), hudSceneFields);
   hudScene.hidden = true;
   const worldFields = [
     ["loc", "Location"],
@@ -2952,19 +3170,19 @@ function setup(ctx) {
     ["obstacles", "Obstacles"]
   ];
   const hudWorldValues = worldFields.map(([tag, label]) => {
-    const row = el3("div");
+    const row = el4("div");
     row.dataset.world = tag;
-    const value = el3("dd");
-    row.append(el3("dt", "la-hud-label", label), value);
+    const value = el4("dd");
+    row.append(el4("dt", "la-hud-label", label), value);
     const scene = ["room", "pacing", "audio", "entries", "obstacles"].includes(tag);
     const grid = scene ? hudSceneFields : hudWorld;
     grid.append(row);
     return { tag, row, value, scene };
   });
-  const hudMap = el3("button", "la-hud-minimap");
+  const hudMap = el4("button", "la-hud-minimap");
   hudMap.type = "button";
   hudMap.setAttribute("aria-label", "Open local map");
-  hudLocation.append(el3("strong", undefined, "World Status"), hudWorld, hudScene);
+  hudLocation.append(el4("strong", undefined, "World Status"), hudWorld, hudScene);
   hudHead.append(hudMap);
   hudPanels.append(hudHealth, hudLocation);
   let hudMapLayer;
@@ -2994,18 +3212,18 @@ function setup(ctx) {
     }
     hudMap.append(preview);
   }
-  const quickRecap = el3("div", "la-quick-line la-quick-recap");
+  const quickRecap = el4("div", "la-quick-line la-quick-recap");
   quickRecap.setAttribute("role", "status");
-  const hudLog = el3("div", "la-hud-panel");
-  hudLog.append(el3("span", "la-hud-label", "Last turn"), quickRecap);
-  const quickActions = el3("div", "la-quick-actions");
+  const hudLog = el4("div", "la-hud-panel");
+  hudLog.append(el4("span", "la-hud-label", "Last turn"), quickRecap);
+  const quickActions = el4("div", "la-quick-actions");
   const quickButtons = new Map;
   for (const [id, label] of [["map", "◇ Map"], ["inv", "▣ Inventory"], ["health", "♥ Health"], ["ledger", "▤ Ledger"], ["full", "✦ Full Atlas"]]) {
-    const button = el3("button", "la-btn");
+    const button = el4("button", "la-btn");
     const [icon, ...words] = label.split(" ");
-    const glyph = el3("span", "la-hud-action-icon", icon);
+    const glyph = el4("span", "la-hud-action-icon", icon);
     glyph.setAttribute("aria-hidden", "true");
-    button.append(glyph, el3("span", undefined, words.join(" ")));
+    button.append(glyph, el4("span", undefined, words.join(" ")));
     button.type = "button";
     button.dataset.quick = id;
     if (id !== "ledger")
@@ -3015,7 +3233,7 @@ function setup(ctx) {
   hudMap.hidden = true;
   quick.append(hudHead, hudPanels, hudLog, quickActions);
   if (messageMount) {
-    inline = el3("section", "la-inline");
+    inline = el4("section", "la-inline");
     inline.setAttribute("aria-label", "Atlas details");
     inline.hidden = true;
     inline.append(root);
@@ -3129,13 +3347,13 @@ function setup(ctx) {
     if (!state.activeChatId) {
       hudBadge.textContent = "No Chat";
       emptyOverlay.hidden = false;
-      emptyOverlay.replaceChildren(el3("strong", undefined, "Open a roleplay chat"), el3("span", undefined, "LumiAtlas tracks states per chat."));
+      emptyOverlay.replaceChildren(el4("strong", undefined, "Open a roleplay chat"), el4("span", undefined, "LumiAtlas tracks states per chat."));
       return;
     }
     hudBadge.textContent = layer && layer.tiles.length > 0 ? `${layer.name}${state.scale === "local" ? ` · F${state.floor}` : ""} (${tiles.length})` : state.scale.toUpperCase();
     if (!layer || tiles.length === 0) {
       emptyOverlay.hidden = false;
-      emptyOverlay.replaceChildren(el3("strong", undefined, `No ${state.scale} tiles yet`), el3("span", undefined, state.config.rebuildConnectionId ?? state.config.connectionId ? "Click Analyze to generate." : "Pick a model in Settings, then Analyze."));
+      emptyOverlay.replaceChildren(el4("strong", undefined, `No ${state.scale} tiles yet`), el4("span", undefined, state.config.rebuildConnectionId ?? state.config.connectionId ? "Click Analyze to generate." : "Pick a model in Settings, then Analyze."));
       return;
     }
     emptyOverlay.hidden = true;
@@ -3301,40 +3519,40 @@ ${tile.summary}` : ""}`;
     inspector.replaceChildren();
     const layer = currentLayer();
     if (!layer || !layer.tiles.length) {
-      inspector.append(el3("div", "la-subtitle", "Select a tile to inspect."));
+      inspector.append(el4("div", "la-subtitle", "Select a tile to inspect."));
       return;
     }
     const visible = getVisibleTiles(layer, state.floor);
     const tile = visible.find((t) => t.id === state.selectedTileId) ?? visible.find((t) => t.id === layer.currentTileId) ?? visible[0];
     if (!tile)
       return;
-    const head = el3("div", "la-insp-head");
-    head.append(el3("div", "la-insp-title", tile.name));
-    const pills = el3("div", "la-pill-row");
+    const head = el4("div", "la-insp-head");
+    head.append(el4("div", "la-insp-title", tile.name));
+    const pills = el4("div", "la-pill-row");
     const statusClass = tile.status === "current" || layer.currentTileId === tile.id ? "la-pill la-pill-current" : tile.status === "locked" || tile.status === "unexplored" ? "la-pill la-pill-locked" : "la-pill";
-    pills.append(el3("span", statusClass, layer.currentTileId === tile.id ? "here" : tile.status));
-    pills.append(el3("span", "la-pill", tile.kind));
+    pills.append(el4("span", statusClass, layer.currentTileId === tile.id ? "here" : tile.status));
+    pills.append(el4("span", "la-pill", tile.kind));
     if (tile.basis === "charted")
-      pills.append(el3("span", "la-pill", "Charted"));
+      pills.append(el4("span", "la-pill", "Charted"));
     if (tile.sizeLabel)
-      pills.append(el3("span", "la-pill", tile.sizeLabel));
+      pills.append(el4("span", "la-pill", tile.sizeLabel));
     head.append(pills);
     inspector.append(head);
     if (tile.summary)
-      inspector.append(el3("p", "la-insp-summary", tile.summary));
+      inspector.append(el4("p", "la-insp-summary", tile.summary));
     if (tile.features.length > 0 && tile.status !== "locked" && tile.status !== "unexplored") {
-      inspector.append(el3("div", "la-insp-section-label", "Features & Hooks"));
-      const ul = el3("ul", "la-feature-list");
+      inspector.append(el4("div", "la-insp-section-label", "Features & Hooks"));
+      const ul = el4("ul", "la-feature-list");
       for (const feat of tile.features)
-        ul.append(el3("li", undefined, feat));
+        ul.append(el4("li", undefined, feat));
       inspector.append(ul);
     }
     if (tile.pins.length > 0) {
-      inspector.append(el3("div", "la-insp-section-label", "Character Pins"));
-      const row = el3("div", "la-chip-row");
+      inspector.append(el4("div", "la-insp-section-label", "Character Pins"));
+      const row = el4("div", "la-chip-row");
       for (const pin of tile.pins) {
-        const chip = el3("span", "la-pin-chip");
-        const dot = el3("span", "la-pin-dot");
+        const chip = el4("span", "la-pin-chip");
+        const dot = el4("span", "la-pin-dot");
         dot.style.background = defaultPinColor(pin);
         chip.append(dot, document.createTextNode(pinLabelText(pin)));
         row.append(chip);
@@ -3350,10 +3568,10 @@ ${tile.summary}` : ""}`;
     }
     const neighbors = Array.from(neighborIds).map((id) => layer.tiles.find((t) => t.id === id)).filter((t) => !!t);
     if (neighbors.length > 0) {
-      inspector.append(el3("div", "la-insp-section-label", "Connected Routes"));
-      const row = el3("div", "la-chip-row");
+      inspector.append(el4("div", "la-insp-section-label", "Connected Routes"));
+      const row = el4("div", "la-chip-row");
       for (const n of neighbors) {
-        const btn = el3("button", "la-neighbor-btn", n.floor !== tile.floor ? `${n.name} (F${n.floor})` : n.name);
+        const btn = el4("button", "la-neighbor-btn", n.floor !== tile.floor ? `${n.name} (F${n.floor})` : n.name);
         btn.type = "button";
         btn.addEventListener("click", () => {
           state.floor = n.floor;
@@ -3366,7 +3584,7 @@ ${tile.summary}` : ""}`;
       inspector.append(row);
     }
     if (state.atlas?.notes && state.atlas.notes.length > 0) {
-      inspector.append(el3("div", "la-notes", state.atlas.notes.join(" · ")));
+      inspector.append(el4("div", "la-notes", state.atlas.notes.join(" · ")));
     }
   }
   function renderStatusBar() {
@@ -3383,13 +3601,13 @@ ${tile.summary}` : ""}`;
     const loc = extract("loc");
     const weather = extract("weather");
     if (time)
-      statusBar.append(el3("span", "la-status-badge", `\uD83D\uDD50 ${time}`));
+      statusBar.append(el4("span", "la-status-badge", `\uD83D\uDD50 ${time}`));
     if (date)
-      statusBar.append(el3("span", "la-status-badge", `\uD83D\uDCC5 ${date}`));
+      statusBar.append(el4("span", "la-status-badge", `\uD83D\uDCC5 ${date}`));
     if (loc)
-      statusBar.append(el3("span", "la-status-badge", `\uD83D\uDCCD ${loc}`));
+      statusBar.append(el4("span", "la-status-badge", `\uD83D\uDCCD ${loc}`));
     if (weather)
-      statusBar.append(el3("span", "la-status-badge", weather));
+      statusBar.append(el4("span", "la-status-badge", weather));
   }
   function renderStateContent() {
     const section = STATE_SECTIONS.find((s) => s.id === state.stateSection);
@@ -3400,26 +3618,26 @@ ${tile.summary}` : ""}`;
     const caret = priorSearch && tree.activeElement === priorSearch ? [priorSearch.selectionStart, priorSearch.selectionEnd] : null;
     stateContent.replaceChildren();
     if (!state.activeChatId) {
-      stateContent.append(el3("p", "la-subtitle", "Open a chat to view states."));
+      stateContent.append(el4("p", "la-subtitle", "Open a chat to view states."));
       return;
     }
     if (state.internalLoading) {
-      stateContent.append(el3("p", "la-subtitle", "Loading states…"));
+      stateContent.append(el4("p", "la-subtitle", "Loading states…"));
       return;
     }
     if (state.internalInvalid || state.error && !state.internalState) {
-      stateContent.append(el3("p", "la-subtitle", "Unable to load states."));
+      stateContent.append(el4("p", "la-subtitle", "Unable to load states."));
       return;
     }
     if (!state.internalState) {
-      stateContent.append(el3("p", "la-subtitle", "No states available for this chat."));
+      stateContent.append(el4("p", "la-subtitle", "No states available for this chat."));
       return;
     }
     if (!section)
       return;
     const raw = state.internalState.sections[section.id] ?? "";
     if (!raw.trim()) {
-      stateContent.append(el3("p", "la-subtitle", `No ${section.label.toLowerCase()} data available.`));
+      stateContent.append(el4("p", "la-subtitle", `No ${section.label.toLowerCase()} data available.`));
       return;
     }
     renderStateSection({
@@ -3446,22 +3664,29 @@ ${tile.summary}` : ""}`;
       item.classList.toggle("la-active", sectionId === state.stateSection);
     });
   }
+  let ledgerSource;
+  let ledgerChat = null;
+  let ledgerRoot = null;
+  function currentLedger() {
+    const raw = state.activeChatId && !state.internalLoading && !state.internalInvalid && !state.atlas?.stale ? state.internalState?.ledger : undefined;
+    if (raw !== ledgerSource || ledgerChat !== state.activeChatId) {
+      ledgerSource = raw;
+      ledgerChat = state.activeChatId;
+      ledgerRoot = revealedLedger(raw);
+      ledgerBody.replaceChildren();
+    }
+    return ledgerRoot;
+  }
   function renderLedger() {
-    ledgerBody.replaceChildren();
-    if (!state.activeChatId) {
-      ledgerBody.append(el3("div", "la-ledger-empty", "Open a chat to view the ledger."));
+    const root = currentLedger();
+    if (root) {
+      if (!ledgerBody.firstElementChild)
+        ledgerBody.append(renderLedgerMenu(root));
       return;
     }
-    if (state.internalLoading) {
-      ledgerBody.append(el3("div", "la-ledger-empty", "Loading…"));
-      return;
-    }
-    const content = state.internalState ? revealedLedger(state.internalState.ledger) : null;
-    if (content) {
-      ledgerBody.append(el3("div", "la-ledger-content", content));
-    } else {
-      ledgerBody.append(el3("div", "la-ledger-empty", "No revealed Ledger available."));
-    }
+    const message = !state.activeChatId ? "Open a chat to view the ledger." : state.internalLoading ? "Loading…" : "No revealed Ledger available.";
+    if (ledgerBody.textContent !== message)
+      ledgerBody.replaceChildren(el4("div", "la-ledger-empty", message));
   }
   function readSavedFields(sectionName) {
     const fields = new Map;
@@ -3497,7 +3722,7 @@ ${tile.summary}` : ""}`;
     locationEl.textContent = state.atlas?.currentLocation && state.atlas.currentLocation !== "Unknown" ? state.atlas.currentLocation : "LumiAtlas";
     subtitleEl.textContent = state.statusMessage;
     if (inline) {
-      const ledgerAvailable = !state.atlas?.stale && Boolean(revealedLedger(state.internalState?.ledger));
+      const ledgerAvailable = Boolean(currentLedger());
       const ledgerButton = quickButtons.get("ledger");
       if (ledgerAvailable && !ledgerButton.parentElement)
         quickActions.insertBefore(ledgerButton, quickButtons.get("full"));
@@ -3538,8 +3763,8 @@ ${tile.summary}` : ""}`;
       const health = readHealth(condition);
       hudResources.replaceChildren();
       for (const reading of health.vitals.filter((r) => r.label === "Health" || r.label === "Mana" || r.label === "Stamina")) {
-        const row = el3("div", "la-hud-resource");
-        row.append(el3("span", undefined, `${reading.label} ${reading.display}`), healthMeter(row.ownerDocument, reading));
+        const row = el4("div", "la-hud-resource");
+        row.append(el4("span", undefined, `${reading.label} ${reading.display}`), healthMeter(row.ownerDocument, reading));
         hudResources.append(row);
       }
       hudResources.hidden = !hudResources.childElementCount;
@@ -3547,9 +3772,9 @@ ${tile.summary}` : ""}`;
       const changes = state.atlas?.lastTurnChanges;
       const notice = state.atlas?.stale ? "Atlas needs reconciliation" : state.error ? "Atlas update failed" : state.busy ? "Checking the latest reply…" : null;
       if (!notice && changes?.length) {
-        const log = el3("ul", "la-hud-turn-log");
+        const log = el4("ul", "la-hud-turn-log");
         for (const change of changes)
-          log.append(el3("li", undefined, change));
+          log.append(el4("li", undefined, change));
         quickRecap.replaceChildren(log);
       } else
         quickRecap.textContent = notice ?? (changes ? "No tracked changes" : "No turn recap yet");
@@ -3581,16 +3806,16 @@ ${tile.summary}` : ""}`;
       [rebuildConnSelect, state.config.rebuildConnectionId, "Same as Updates"]
     ]) {
       select.replaceChildren();
-      const blank = el3("option", undefined, placeholder);
+      const blank = el4("option", undefined, placeholder);
       blank.value = "";
       select.append(blank);
       for (const c of state.connections) {
-        const opt = el3("option", undefined, c.model ? `${c.name} (${c.model})` : c.name);
+        const opt = el4("option", undefined, c.model ? `${c.name} (${c.model})` : c.name);
         opt.value = c.id;
         select.append(opt);
       }
       if (id && !state.connections.some((c) => c.id === id)) {
-        const missing = el3("option", undefined, "Saved connection unavailable");
+        const missing = el4("option", undefined, "Saved connection unavailable");
         missing.value = id;
         select.append(missing);
       }
@@ -3644,14 +3869,14 @@ ${state.stream.outputTail}`;
     zoneSelect.disabled = layers.length === 0;
     zoneSelect.replaceChildren();
     if (!layers.length) {
-      const empty = el3("option", undefined, "No maps available");
+      const empty = el4("option", undefined, "No maps available");
       empty.value = "";
       zoneSelect.append(empty);
     } else {
       const activeId = state.atlas?.maps?.[state.scale]?.id ?? null;
       for (const l of layers) {
         const isCurrent = l.id === activeId;
-        const opt = el3("option", undefined, `${l.name} (${l.tiles.length} ${l.tiles.length === 1 ? "tile" : "tiles"})${isCurrent ? " · Current" : ""}`);
+        const opt = el4("option", undefined, `${l.name} (${l.tiles.length} ${l.tiles.length === 1 ? "tile" : "tiles"})${isCurrent ? " · Current" : ""}`);
         opt.value = l.id;
         zoneSelect.append(opt);
       }
@@ -3663,7 +3888,7 @@ ${state.stream.outputTail}`;
     floorSelect.hidden = floors.length < 2;
     if (floors.length > 1) {
       for (const f of floors) {
-        const btn = el3("button", `la-btn${state.floor === f ? " la-btn-active" : ""}`, `F${f}`);
+        const btn = el4("button", `la-btn${state.floor === f ? " la-btn-active" : ""}`, `F${f}`);
         btn.type = "button";
         btn.setAttribute("aria-pressed", String(state.floor === f));
         btn.addEventListener("click", () => selectFloor(f));
@@ -3672,7 +3897,7 @@ ${state.stream.outputTail}`;
     }
     if (floorSelect.options.length !== floors.length || floors.some((f, index) => floorSelect.options[index].value !== String(f))) {
       floorSelect.replaceChildren(...floors.map((f) => {
-        const option = el3("option", undefined, `Floor ${f}`);
+        const option = el4("option", undefined, `Floor ${f}`);
         option.value = String(f);
         return option;
       }));

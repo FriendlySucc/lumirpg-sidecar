@@ -7,7 +7,8 @@ import {
 } from './geometry.js'
 import { HEALTH_STYLES, healthMeter, readHealth, renderHealth } from './health-panel.js'
 import { sameMapZone } from './map-identity.js'
-import { LEDGER_ELEMENT, renderStateSection } from './state-renderer.js'
+import { renderStateSection } from './state-renderer.js'
+import { ledgerMenuCss, renderLedgerMenu } from './ledger-menu.js'
 import type {
   AtlasState,
   BackendToFrontendMessage,
@@ -28,6 +29,7 @@ const ATLAS_ICON_SVG =
 
 const STYLES = `
 ${HEALTH_STYLES}
+${ledgerMenuCss}
 .la-root, .la-message-panel {
   --la-base: #201720;
   --la-surface: #2a1c29;
@@ -557,7 +559,7 @@ ${HEALTH_STYLES}
 /* ── Ledger ── */
 .la-ledger-body { padding: 6px 8px; }
 .la-ledger-empty { color: var(--la-muted); font-size: 0.92em; text-align: center; padding: 10px; }
-.la-ledger-content { font-size: 0.92em; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--la-soft); }
+
 
 @container (max-width: 28em) {
   .la-state-layout { flex-direction: column; }
@@ -651,46 +653,9 @@ function readInternalSnapshot(raw: unknown): InternalSnapshot | null {
   return { sections, ledger: typeof value.ledger === 'string' ? value.ledger : undefined }
 }
 
-function formatStateText(raw: string, omitLedger = false): string {
-  const input = raw.trim()
-  if (!input || /<!\s*(?:DOCTYPE|ENTITY)/i.test(input)) return input
-  try {
-    const parser = new window.DOMParser()
-    const parsed = parser.parseFromString(`<root xmlns:state="urn:lumi-atlas:state">${input}</root>`, 'application/xml')
-    if (parsed.querySelector('parsererror')) return input
-    const lines: string[] = []
-    const walk = (node: Element, depth: number): void => {
-      if (omitLedger && LEDGER_ELEMENT.test(node.tagName)) return
-      const label = node.tagName.replace(/^state:/, '').replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2')
-      const children = Array.from(node.children)
-      const indent = '  '.repeat(depth)
-      if (!children.length) {
-        const text = node.textContent?.trim()
-        if (text) lines.push(`${indent}${label}: ${text}`)
-        return
-      }
-      lines.push(`${indent}${label}:`)
-      for (const child of children) walk(child, depth + 1)
-    }
-    const root = parsed.documentElement
-    const elements = Array.from(root.children)
-    if (!elements.length) return root.textContent?.trim() ?? input
-    for (const node of elements) {
-      if (omitLedger && LEDGER_ELEMENT.test(node.tagName)) continue
-      if (node.tagName.startsWith('state:')) {
-        for (const child of Array.from(node.children)) walk(child, 0)
-        if (!node.children.length && node.textContent?.trim()) lines.push(node.textContent.trim())
-      } else {
-        walk(node, 0)
-      }
-    }
-    return lines.join('\n') || ''
-  } catch {
-    return input
-  }
-}
 
-function revealedLedger(raw: string | undefined): string | null {
+
+function revealedLedger(raw: string | undefined): Element | null {
   if (!raw?.trim() || /<!\s*(?:DOCTYPE|ENTITY)/i.test(raw)) return null
   try {
     const parsed = new window.DOMParser().parseFromString(`<root>${raw}</root>`, 'application/xml')
@@ -701,8 +666,8 @@ function revealedLedger(raw: string | undefined): string | null {
     if (ledger.tagName !== 'details' || !ledger.classList.contains('ldg-source')) return null
     if (ledger.getElementsByTagName('details').length) return null
     const activations = Array.from(ledger.getElementsByTagName('activation'))
-    if (activations.length !== 1 || activations[0].children.length || activations[0].textContent?.trim() !== 'REVEALED') return null
-    return formatStateText(raw)
+    if (activations.length !== 1 || activations[0].parentElement !== ledger || activations[0].children.length || activations[0].textContent?.trim() !== 'REVEALED') return null
+    return ledger
   } catch {
     return null
   }
@@ -1645,22 +1610,30 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   // ── Render: Ledger ──
+  let ledgerSource: string | undefined
+  let ledgerChat: string | null = null
+  let ledgerRoot: Element | null = null
+  function currentLedger(): Element | null {
+    const raw = state.activeChatId && !state.internalLoading && !state.internalInvalid && !state.atlas?.stale
+      ? state.internalState?.ledger : undefined
+    if (raw !== ledgerSource || ledgerChat !== state.activeChatId) {
+      ledgerSource = raw
+      ledgerChat = state.activeChatId
+      ledgerRoot = revealedLedger(raw)
+      ledgerBody.replaceChildren()
+    }
+    return ledgerRoot
+  }
+
   function renderLedger(): void {
-    ledgerBody.replaceChildren()
-    if (!state.activeChatId) {
-      ledgerBody.append(el('div', 'la-ledger-empty', 'Open a chat to view the ledger.'))
+    const root = currentLedger()
+    if (root) {
+      if (!ledgerBody.firstElementChild) ledgerBody.append(renderLedgerMenu(root))
       return
     }
-    if (state.internalLoading) {
-      ledgerBody.append(el('div', 'la-ledger-empty', 'Loading…'))
-      return
-    }
-    const content = state.internalState ? revealedLedger(state.internalState.ledger) : null
-    if (content) {
-      ledgerBody.append(el('div', 'la-ledger-content', content))
-    } else {
-      ledgerBody.append(el('div', 'la-ledger-empty', 'No revealed Ledger available.'))
-    }
+    const message = !state.activeChatId ? 'Open a chat to view the ledger.'
+      : state.internalLoading ? 'Loading…' : 'No revealed Ledger available.'
+    if (ledgerBody.textContent !== message) ledgerBody.replaceChildren(el('div', 'la-ledger-empty', message))
   }
 
   function readSavedFields(sectionName: 'inv' | 'world'): Map<string, string> {
@@ -1694,7 +1667,7 @@ export function setup(ctx: SpindleFrontendContext) {
     locationEl.textContent = state.atlas?.currentLocation && state.atlas.currentLocation !== 'Unknown' ? state.atlas.currentLocation : 'LumiAtlas'
     subtitleEl.textContent = state.statusMessage
     if (inline) {
-      const ledgerAvailable = !state.atlas?.stale && Boolean(revealedLedger(state.internalState?.ledger))
+      const ledgerAvailable = Boolean(currentLedger())
       const ledgerButton = quickButtons.get('ledger')!
       if (ledgerAvailable && !ledgerButton.parentElement) quickActions.insertBefore(ledgerButton, quickButtons.get('full')!)
       if (!ledgerAvailable) {
