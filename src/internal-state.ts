@@ -159,6 +159,20 @@ function legacyLedger(content: string): string | undefined {
   return ledger
 }
 
+/** Ledger and state envelopes need not be emitted on the same turn. Never
+ * skip a newer malformed Ledger in favor of an older revealed one. */
+export function branchLedger(messages: readonly StateMessage[]): string | null | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role !== 'assistant' || !m.content.includes('ldg-source')) continue
+    try {
+      const ledger = legacyLedger(m.content)
+      if (ledger !== undefined) return ledger
+    } catch { return null }
+  }
+  return undefined
+}
+
 export interface LegacyImportSelection {
   /** Explicitly select missing section names and/or missing record identities. */
   sections?: string[]

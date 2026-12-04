@@ -12,30 +12,56 @@ const commitKey = `lumi-atlas-v2/rebuild-commits/${chat}.json`
 const longRows = () => Array.from({length:72}, (_, i) => msg(`long${i}`, i % 2 ? 'assistant' : 'user',
   `${i === 0 ? 'Opening facts: Ferry Guild.' : i === 37 ? 'Middle facts: Reed Bank.' : i === 71 ? 'Current reply: North Dock.' : `Scene ${i}.`} ${'Unrelated scene prose. '.repeat(72)}`))
 
-function stagedFixture(stopAt?: string) {
-  const seen: {stage: string; chars: number; output: number; text: string}[] = []
-  return {seen, stream: async function* (request: Bag) {
-    const text: string = request.messages[1].content
-    const stage = request.messages[0].content.match(/^LumiAtlas Rebuild step: ([\w:-]+)/)?.[1] ?? 'monolith'
-    const title = stage.startsWith('evidence:') ? 'evidence' : stage.replace(/:\d+$/, '')
-    if (title === stopAt) throw new Error('Connection interrupted')
-    const mapPatch = title === 'map:region' ? {region:{id:'river',name:'River',tiles:[{id:'bank',name:'Reed Bank'}]}} : {}
-    const names: string[] = JSON.parse(text.match(/Validated cast \(JSON\): (\[[^\n]*?\])\./)?.[1] ?? '[]')
-    const cast = (row: (i:number) => unknown) => Object.fromEntries(Array.from({length:36}, (_, i) => i)
-      .filter(i => !names.length || names.includes(`Actor ${i}`)).map(i => [`Actor ${i}`,row(i)]))
-    const statePatch = title === 'state:entity_state' ? {entity_state:cast(i => ({persona:`Profile ${i}. ${'Observed trait '.repeat(45)}`}))}
-      : title === 'state:thoughts' ? {thoughts:cast(i => ({tQ1:`Thought ${i}. ${'Relevant inference '.repeat(36)}`}))}
-      : title === 'state:entityMem' ? {entityMem:cast(i => [`Memory ${i}. ${'Remembered event '.repeat(42)}`])}
-      : title === 'state:rosters' ? {offscreen_agendas:cast(() => ({loc:'Reed Bank'}))}
-      : title === 'state:world-inventory' ? {world:{time:'Dusk',loc:'North Dock'}} : {}
-    const data = title === 'evidence' ? {facts:['Opening facts: Ferry Guild.', 'Middle facts: Reed Bank.', 'Current reply: North Dock.'].filter(m => text.includes(m))}
-      : title === 'plans' ? {sites:[{id:'north-dock',name:'North Dock'}]}
-      : title === 'plan:north-dock' ? {statePatch:{},mapPatch:{localZones:[{id:'north-dock',name:'North Dock',tiles:[{id:'entrance',name:'Entrance'}]}]}}
-      : {statePatch,mapPatch};
-    const body = JSON.stringify(data)
-    seen.push({stage, chars:body.length, output:request.parameters.max_tokens, text})
-    yield {type:'done',content:body,finish_reason:'stop'}
-  }}
+const groupedStages = ['personal','simulation','map']
+const revealedLedger = '<details class="ldg-source"><activation>REVEALED</activation><awakening_evidence>Player confirmed</awakening_evidence><reveal_event>Gate opened</reveal_event>' +
+  '<ledger_status><progression>Level 3 | EXP: 12/50</progression></ledger_status><transactions>+2 EXP already applied</transactions><notifications>∅</notifications><checks>∅</checks></details>'
+
+function rebuildStage(request: Bag): string {
+  return request.messages[0].content.match(/LumiAtlas Rebuild step: ([\w:-]+)/)?.[1] ?? 'compact'
+}
+
+function groupedResponse(stage: string) {
+  const cast = (row: (i:number) => unknown) => Object.fromEntries(Array.from({length:36}, (_, i) => [`Actor ${i}`,row(i)]))
+  switch (stage) {
+    case 'personal': return {statePatch:{
+      entity_state:cast(i => ({persona:`Profile ${i}. ${'Observed trait '.repeat(24)}`})),
+      thoughts:cast(i => ({tQ1:`Thought ${i}. ${'Relevant inference '.repeat(22)}`})),
+      entityMem:cast(i => [`Memory ${i}. ${'Remembered event '.repeat(22)}`]),
+      inv:{items:{compass:{name:'Brass compass',quantity:'1'}}},
+      dam:{'Actor 0→Actor 1':{intent:'Help the crew'}}, pair:{'Actor 0↔Actor 1':{mode:'WARM'}},
+    }, mapPatch:{}}
+    case 'simulation': return {statePatch:{
+      world:{time:'Dusk',loc:'North Dock'}, onscreen:{'Ferry Captain':{move:'Wait'}},
+      offscreen_agendas:cast(i => ({loc:'Reed Bank',agenda:`Agenda ${i}. ${'Inspect the ferry crossing. '.repeat(34)}`})),
+      locations:{loc_rend:{bank:{name:'Reed Bank'}}}, reputation:{'Ferry Guild':{standing:'Trusted'}},
+      tracks:{main:'The crossing'}, arc:{info:'Return to the docks'}, leads:{active_leads:{append:['Visit port']}},
+      chekhov:{chamber:{append:['Letter']}}, story_notes:{threads:'Find the ferry'}, notebook:{ent:{append:['Tide out']}}, vent:{vent:'Stand by'},
+    }, mapPatch:{}}
+    case 'map': return {statePatch:{}, mapPatch:{
+      local:{id:'wharf',name:'Wharf',tiles:[{id:'pier',name:'Pier'}]},
+      region:{id:'river',name:'River',tiles:[{id:'bank',name:'Reed Bank'}]},
+      world:{id:'coast',name:'Coast',tiles:[{id:'delta',name:'Delta'}]},
+      localZones:[{id:'north-dock',name:'North Dock',tiles:[{id:'entrance',name:'Entrance'}]}],
+    }}
+    case 'ledger': return {ledger:'unchanged'}
+    case 'compact': return quiet
+    default: throw new Error(`Unexpected Rebuild stage ${stage}`)
+  }
+}
+
+function stagedFixture(options: {
+  stopAt?: string
+  respond?: (stage:string, attempt:number) => {content:string; finish_reason?:string} | undefined
+} = {}) {
+  const seen: {stage: string; text: string; output: number}[] = []
+  function reply(request: Bag) {
+    const stage = rebuildStage(request)
+    seen.push({stage,text:request.messages[1].content,output:request.parameters.max_tokens})
+    if (stage === options.stopAt) throw new Error('Connection interrupted')
+    const response = options.respond?.(stage, seen.filter(call => call.stage === stage).length)
+    return {finish_reason:'stop',...(response ?? {content:JSON.stringify(groupedResponse(stage))})}
+  }
+  return {seen, raw:reply, stream:async function* (request: Bag) { yield {type:'done',...reply(request)} }}
 }
 let sequence = 0
 function msg(id: string, role: 'user' | 'assistant' | 'system', content: string, hidden = false) {
@@ -88,64 +114,144 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
 }
 
-test('large Rebuild assembles over 75,000 generated characters from bounded steps', async()=>{
-  const h = await harness(longRows(), {})
-  const f = stagedFixture()
-  ;(globalThis as Bag).spindle.generate.rawStream = f.stream
+test('large Rebuild reloads over 75,000 characters from three calls with the full visible source', async()=>{
+  const rows = longRows()
+  rows.splice(3,0,msg('hidden','assistant','HiddenBranchMarker',true),msg('system','system','SystemOnlyMarker'))
+  const h = await harness(rows, {})
+  const fixture = stagedFixture()
+  ;(globalThis as Bag).spindle.generate.rawStream = fixture.stream
   const result = await h.run('rebuild')
+  expect(fixture.seen.map(call => call.stage)).toEqual(groupedStages)
   expect(result.status).toBe('ready')
-  expect(f.seen.every(step => step.stage !== 'monolith' && step.output <= 8192)).toBe(true)
-  expect(f.seen.reduce((sum, step) => sum + step.chars, 0)).toBeGreaterThan(75_000)
-  expect(f.seen.filter(step => step.stage.startsWith('evidence:')).map(step => step.text).join()).toContain('Current reply: North Dock.')
-  expect(f.seen.find(step => step.stage === 'map:region')?.text).toContain('Middle facts: Reed Bank.')
-  const batches = f.seen.filter(step => step.stage.startsWith('state:entity_state:'))
-  expect(batches).toHaveLength(2)
-  expect(batches[0].text).toContain('Opening facts: Ferry Guild.')
+  const visible = rows.filter(row => !row.hidden && row.role !== 'system')
+  for (const {text,output} of fixture.seen) {
+    expect(output).toBeGreaterThan(0)
+    expect(output).toBeLessThanOrEqual(16_384)
+    let end = 0
+    for (const row of visible) {
+      const content = row.content.trim()
+      const index = text.indexOf(content,end)
+      expect(index).toBeGreaterThanOrEqual(end)
+      end = index + content.length
+    }
+    for (const marker of ['CardOnlyMarker','PersonaOnlyMarker','LoreOnlyMarker']) expect(text).toContain(marker)
+    expect(text).not.toMatch(/HiddenBranchMarker|SystemOnlyMarker/)
+  }
   expect(h.writes.filter(key => key === jsonKey)).toEqual([jsonKey])
   expect(h.files.has(draftKey)).toBe(false)
-  const restarted = await harness(longRows(), Object.fromEntries(h.files))
+  const restarted = await harness(rows, Object.fromEntries(h.files))
   const loaded = await restarted.init()
-  expect(loaded.internalState.sections.entity_state).toContain('Profile 35.')
-  expect(loaded.internalState.sections.thoughts).toContain('Thought 35.')
-  expect(loaded.internalState.sections.entityMem).toContain('Memory 35.')
+  expect(loaded.internalState.sections).toEqual(result.internalState.sections)
+  const sections = loaded.internalState.sections
+  expect(Object.values<string>(sections).join('').length).toBeGreaterThan(75_000)
+  for (const [key,marker] of Object.entries({entity_state:'Profile 35.', thoughts:'Thought 35.', entityMem:'Memory 35.',
+    dam:'Help the crew', pair:'WARM', inv:'Brass compass', world:'North Dock', onscreen:'Ferry Captain',
+    offscreen_agendas:'Agenda 35.', locations:'Reed Bank', reputation:'Trusted', tracks:'The crossing',
+    arc:'Return to the docks', leads:'Visit port', chekhov:'Letter', story_notes:'Find the ferry', notebook:'Tide out', vent:'Stand by'})) {
+    expect(sections[key]).toContain(marker)
+  }
+  expect(loaded.state.maps.local.tiles[0].id).toBe('pier')
   expect(loaded.state.maps.region.tiles[0].id).toBe('bank')
+  expect(loaded.state.maps.world.tiles[0].id).toBe('delta')
   expect(loaded.state.chartedZones[0].id).toBe('north-dock')
 })
 
-test.each(['length','stop'])('incomplete initial JSON (%s) falls back to bounded Rebuild and retries only the rejected step', async(finish)=>{
-  const h = await harness([...old], {})
+test.each([
+  ['absent',''],
+  ['dormant',revealedLedger.replace('REVEALED','DORMANT')],
+  ['comment only',revealedLedger.replace('<activation>REVEALED</activation>','<!-- <activation>REVEALED</activation> -->')],
+  ['ambiguous',revealedLedger.replace('</activation>','</activation><activation>DORMANT</activation>')],
+  ['revealed',revealedLedger],
+])('small Rebuild resolves Ledger status (%s) without a model gating call', async(kind,ledger)=>{
+  const rows = [old[0],{...old[1],content:`${old[1].content}\n${ledger}`}]
+  const h = await harness(rows,{})
   const fixture = stagedFixture()
-  let truncated = 0, badRegion = 0
-  ;(globalThis as Bag).spindle.generate.rawStream = async function* (request: Bag) {
-    const system = request.messages[0].content as string
-    if (!system.startsWith('LumiAtlas Rebuild step:')) {
-      truncated++
-      yield {type:'done',content:'{"statePatch": {',finish_reason:finish}
-    } else if (system.includes('step: map:region') && badRegion++ === 0) {
-      yield {type:'done',content:'{"statePatch":{},"mapPatch":{"world":{}}}',finish_reason:'stop'}
-    } else yield* fixture.stream(request)
+  ;(globalThis as Bag).spindle.generate.rawStream = fixture.stream
+  const result = await h.run('rebuild')
+  expect(fixture.seen.map(call => call.stage)).toEqual(kind === 'revealed' ? [...groupedStages,'ledger'] : ['compact'])
+  expect(result.status).toBe('ready')
+  if (kind === 'revealed') {
+    expect(fixture.seen[3].text).toContain(revealedLedger)
+    for (const {text} of fixture.seen.slice(0,3)) expect(text).not.toContain('12/50')
+    const restarted = await harness(rows,Object.fromEntries(h.files))
+    expect((await restarted.init()).internalState.ledger).toBe(revealedLedger)
   }
+})
+
+test.each(['still active','later dormant','later malformed'])('Ledger follows branch history across a newer state-only envelope: %s', async(kind)=>{
+  const rows = [...old, msg('a2','assistant',`First reveal. ${revealedLedger}`)]
+  if (kind === 'later dormant') rows.push(msg('a3','assistant',revealedLedger.replace('REVEALED','DORMANT')))
+  if (kind === 'later malformed') rows.push(msg('a3','assistant',revealedLedger.replace('</details>','')))
+  rows.push(msg('a4','assistant','The gate closes. <internal_states><state:world><time>Dusk</time></state:world></internal_states>'))
+  const h = await harness(rows,{})
+  const fixture = stagedFixture()
+  ;(globalThis as Bag).spindle.generate.rawStream = fixture.stream
   expect((await h.run('rebuild')).status).toBe('ready')
-  expect(truncated).toBe(1)
-  expect(badRegion).toBe(2)
-  expect(fixture.seen.filter(step => step.stage === 'state:world-inventory')).toHaveLength(1)
-  expect(fixture.seen.find(step => step.stage === 'map:region')?.text).toContain('Unexpected mapPatch.world')
+  expect(fixture.seen.map(call => call.stage)).toEqual(kind === 'still active' ? [...groupedStages,'ledger'] : ['compact'])
+})
+
+test.each(['no assistant reply','unavailable connection'])('Rebuild makes zero transport calls with %s', async(reason)=>{
+  const h = await harness(reason === 'no assistant reply' ? [old[0]] : [...old])
+  if (reason === 'unavailable connection') (globalThis as Bag).spindle.connections.list = async () => []
+  const result = await h.run('rebuild')
+  expect(result.status).toBe('error')
+  expect(result.message).toMatch(reason === 'no assistant reply' ? /no current assistant/i : /connection is unavailable/i)
+  expect(h.requests).toHaveLength(0)
+  expect(h.writes).toHaveLength(0)
+})
+
+test.each(['length','stop'])('incomplete initial JSON (%s) leaves three calls for grouped Rebuild', async(finish)=>{
+  const h = await harness([...old], {})
+  const fixture = stagedFixture({respond:stage => stage === 'compact' ? {content:'{"statePatch": {',finish_reason:finish} : undefined})
+  ;(globalThis as Bag).spindle.generate.rawStream = fixture.stream
+  const result = await h.run('rebuild')
+  expect(fixture.seen.map(call => call.stage)).toEqual(['compact',...groupedStages])
+  expect(result.status).toBe('ready')
   expect(h.writes.filter(key => key === jsonKey)).toEqual([jsonKey])
 })
 
-test('a failed map step cannot succeed by returning an empty retry', async()=>{
+const invalidRegion = {statePatch:{},mapPatch:{region:{id:'river',name:'River',tiles:[{id:'bank',name:'Bank'}],roads:[{from:'bank',to:'missing'}]}}}
+
+test.each(['rawStream','raw'])('compact fallback stops before a fifth %s call and keeps the saved Atlas', async(transport)=>{
+  const h = await harness([...old], {})
+  h.result.next = {statePatch:{world:{fields:{time:'Morning'}}},mapPatch:{}}
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const checkpoint = structuredClone(h.files.get(jsonKey))
+  const fixture = stagedFixture({respond:(stage,attempt) => {
+    if (stage === 'compact') return {content:'{',finish_reason:'length'}
+    if (stage === 'map' && attempt === 1) return {content:JSON.stringify(invalidRegion)}
+  }})
+  const host = (globalThis as Bag).spindle
+  host.generate = transport === 'raw' ? {raw:fixture.raw} : {rawStream:fixture.stream}
+  const result = await h.run('rebuild')
+  expect(fixture.seen.map(call => call.stage)).toEqual(['compact',...groupedStages])
+  expect(result.status).toBe('error')
+  expect(h.files.get(jsonKey)).toEqual(checkpoint)
+  expect(h.writes.filter(key => key === jsonKey)).toEqual([jsonKey])
+})
+
+test.each(['corrected','empty'])('large Rebuild uses its fourth call for the rejected map (%s repair)', async(repair)=>{
   const h = await harness(longRows())
-  const fixture = stagedFixture()
-  let attempts = 0
-  ;(globalThis as Bag).spindle.generate.rawStream = async function* (request: Bag) {
-    if (!request.messages[0].content.includes('step: map:region')) { yield* fixture.stream(request); return }
-    const mapPatch = attempts++ === 0 ? {region:{id:'river',name:'River',tiles:[{id:'bank',name:'Bank'}],roads:[{from:'bank',to:'missing'}]}} : {}
-    yield {type:'done',content:JSON.stringify({statePatch:{},mapPatch}),finish_reason:'stop'}
+  const fixture = stagedFixture({respond:(stage,attempt) => {
+    if (stage !== 'map') return
+    if (attempt === 1) return {content:JSON.stringify(invalidRegion)}
+    if (repair === 'empty') return {content:JSON.stringify(quiet)}
+  }})
+  ;(globalThis as Bag).spindle.generate.rawStream = fixture.stream
+  const result = await h.run('rebuild')
+  expect(fixture.seen.map(call => call.stage)).toEqual([...groupedStages,'map'])
+  expect(fixture.seen[3].text).toContain('mapPatch.region')
+  if (repair === 'corrected') {
+    expect(result.status).toBe('ready')
+    expect(result.state.maps.region.tiles[0].id).toBe('bank')
+    expect(h.writes.filter(key => key === jsonKey)).toEqual([jsonKey])
+  } else {
+    expect(result.status).toBe('error')
+    expect(result.message).toContain('mapPatch.region')
+    expect(h.writes).not.toContain(jsonKey)
+    expect(h.files.get(legacyKey)).toEqual(legacy())
+    expect(h.files.has(draftKey)).toBe(true)
   }
-  expect((await h.run('rebuild')).message).toContain('mapPatch.region')
-  expect(attempts).toBe(2)
-  expect(h.writes).not.toContain(jsonKey)
-  expect(h.files.has(draftKey)).toBe(true)
 })
 
 test('a failed Rebuild publish move leaves the existing Atlas file intact', async()=>{
@@ -259,7 +365,7 @@ test('a compact repair that exceeds the output limit does not discard its valida
   const compact = host.generate.rawStream
   const staged = stagedFixture()
   host.generate.rawStream = async function* (request: Bag) {
-    if (request.messages[0].content.startsWith('LumiAtlas Rebuild step:')) yield* staged.stream(request)
+    if (rebuildStage(request) !== 'compact') yield* staged.stream(request)
     else if (request.messages[1].content.includes('CORRECTION:')) yield {type:'done',content:'{',finish_reason:'length'}
     else yield* compact(request)
   }
@@ -272,19 +378,18 @@ test('a compact repair that exceeds the output limit does not discard its valida
 test('large Rebuild resumes only unfinished stages after restart without touching the checkpoint', async()=>{
   const rows = longRows()
   const initial = await harness(rows)
-  const first = stagedFixture('map:region')
+  const first = stagedFixture({stopAt:'map'})
   ;(globalThis as Bag).spindle.generate.rawStream = first.stream
   const error = await initial.run('rebuild')
   expect(error.status).toBe('error')
-  expect(error.message).toContain('map:region')
+  expect(error.message).toContain('map')
   expect(initial.writes).not.toContain(jsonKey)
   expect(initial.files.has(draftKey)).toBe(true)
   const restarted = await harness(rows, Object.fromEntries(initial.files))
   const second = stagedFixture()
   ;(globalThis as Bag).spindle.generate.rawStream = second.stream
   expect((await restarted.run('rebuild')).status).toBe('ready')
-  expect(second.seen[0].stage).toBe('map:region')
-  expect(second.seen.some(step => step.stage.startsWith('evidence:'))).toBe(false)
+  expect(second.seen.map(call => call.stage)).toEqual(['map'])
   expect((await restarted.init()).internalState.sections.entityMem).toContain('Memory 35.')
   expect(restarted.files.has(draftKey)).toBe(false)
 })
@@ -296,7 +401,7 @@ test.each(['endpoint', 'reasoning', 'provider settings'])('large Rebuild does no
   const initial = await harness(rows)
   const firstHost = (globalThis as Bag).spindle
   firstHost.connections.list = async () => [connection]
-  firstHost.generate.rawStream = stagedFixture('map:region').stream
+  firstHost.generate.rawStream = stagedFixture({stopAt:'map'}).stream
   expect((await initial.run('rebuild')).status).toBe('error')
   expect(initial.files.has(draftKey)).toBe(true)
   const resumed = await harness(rows,Object.fromEntries(initial.files))
@@ -307,7 +412,7 @@ test.each(['endpoint', 'reasoning', 'provider settings'])('large Rebuild does no
   const fixture = stagedFixture()
   next.generate.rawStream = fixture.stream
   expect((await resumed.run('rebuild')).status).toBe('ready')
-  expect(fixture.seen[0].stage).toBe('evidence:1')
+  expect(fixture.seen[0].stage).toBe('personal')
   expect((await resumed.init()).connections).toEqual([{id:'selected',name:'Chosen connection',model:'fixture-model',provider:'fixture'}])
 })
 
@@ -319,7 +424,7 @@ test.each(['inherit','off'])('unbound Rebuild reasoning: %s determines whether a
     api_url:'https://fixture.example.invalid/v1',updated_at:1,reasoning_bindings:null}]
   host.connections.list = list
   await initial.send({type:'set_reasoning_mode',reasoningMode:mode})
-  host.generate.rawStream = stagedFixture('map:region').stream
+  host.generate.rawStream = stagedFixture({stopAt:'map'}).stream
   expect((await initial.run('rebuild')).status).toBe('error')
   expect(initial.files.has(draftKey)).toBe(mode === 'off')
   const restarted = await harness(rows,Object.fromEntries(initial.files))
@@ -329,14 +434,14 @@ test.each(['inherit','off'])('unbound Rebuild reasoning: %s determines whether a
   const fixture = stagedFixture()
   next.generate.rawStream = fixture.stream
   expect((await restarted.run('rebuild')).status).toBe('ready')
-  expect(fixture.seen[0].stage).toBe(mode === 'off' ? 'map:region' : 'evidence:1')
+  expect(fixture.seen[0].stage).toBe(mode === 'off' ? 'map' : 'personal')
 })
 
 test('Rebuild reads the current connection after fetching story background', async()=>{
   const rows = longRows()
   const initial = await harness(rows)
   const original = (globalThis as Bag).spindle
-  original.generate.rawStream = stagedFixture('map:region').stream
+  original.generate.rawStream = stagedFixture({stopAt:'map'}).stream
   expect((await initial.run('rebuild')).status).toBe('error')
   expect(initial.files.has(draftKey)).toBe(true)
   const h = await harness(rows,Object.fromEntries(initial.files))
@@ -350,7 +455,7 @@ test('Rebuild reads the current connection after fetching story background', asy
   const fixture = stagedFixture()
   host.generate.rawStream = fixture.stream
   expect((await h.run('rebuild')).status).toBe('ready')
-  expect(fixture.seen[0].stage).toBe('evidence:1')
+  expect(fixture.seen[0].stage).toBe('personal')
 })
 
 test('Rebuild discards an in-flight stage if the host changes the connection during generation', async()=>{
@@ -362,13 +467,13 @@ test('Rebuild discards an in-flight stage if the host changes the connection dur
     ? {...profile,api_url:'https://fixture.example.invalid/changed',updated_at:2} : profile)
   const fixture = stagedFixture()
   host.generate.rawStream = async function* (request: Bag) {
-    if (request.messages[0].content.includes('step: map:region')) changed = true
+    if (rebuildStage(request) === 'map') changed = true
     yield* fixture.stream(request)
   }
   const status = await h.run('rebuild')
   expect(status.status).toBe('error')
   expect(status.message).toContain('connection changed during reconstruction')
-  expect(h.files.get(draftKey).steps.some((step:Bag) => step.id === 'map:region')).toBe(false)
+  expect(h.files.get(draftKey).steps.some((step:Bag) => step.id === 'map')).toBe(false)
   expect(h.files.has(jsonKey)).toBe(false)
   expect(h.files.get(legacyKey)).toEqual(legacy())
 })
@@ -376,14 +481,14 @@ test('Rebuild discards an in-flight stage if the host changes the connection dur
 test('large Rebuild does not resume a draft from a different selected reply', async()=>{
   const rows = longRows()
   const initial = await harness(rows)
-  ;(globalThis as Bag).spindle.generate.rawStream = stagedFixture('map:region').stream
+  ;(globalThis as Bag).spindle.generate.rawStream = stagedFixture({stopAt:'map'}).stream
   expect((await initial.run('rebuild')).status).toBe('error')
   rows[71] = {...rows[71], swipe_id:1, content:'A different ending.'}
   const restarted = await harness(rows, Object.fromEntries(initial.files))
   const second = stagedFixture()
   ;(globalThis as Bag).spindle.generate.rawStream = second.stream
   expect((await restarted.run('rebuild')).status).toBe('ready')
-  expect(second.seen[0].stage).toBe('evidence:1')
+  expect(second.seen[0].stage).toBe('personal')
   expect(restarted.files.get(jsonKey).sourceRevision.swipe_id).toBe(1)
 })
 
@@ -1056,9 +1161,9 @@ test('Rebuild profile receives full attached books; settled updates use their ow
   const rebuildRequests: Bag[] = []
   host.generate.rawStream = (request: Bag) => { rebuildRequests.push(request); return staged.stream(request) }
   expect((await h.run('rebuild')).status).toBe('ready')
-  expect(rebuildRequests.length).toBeGreaterThan(1)
+  expect(staged.seen.map(call => call.stage)).toEqual(groupedStages)
   expect(rebuildRequests.every(r => r.connection_id === 'long' && r.reasoning.source === 'off')).toBe(true)
-  expect(staged.seen.some(s => s.stage.startsWith('evidence:') && s.text.includes('EndOfLongChapter'))).toBe(true)
+  for (const {text} of staged.seen) expect(text).toContain('EndOfLongChapter')
   expect(pages).toEqual(Array.from({length:21}, (_, i) => i))
   host.generate.rawStream = regular
   h.rows.push(msg('u2','user','I wait.'),msg('a2','assistant','Nothing changes.'))

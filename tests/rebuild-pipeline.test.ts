@@ -2,123 +2,219 @@ import { expect, test } from 'bun:test'
 import { applyAnalyzeMap } from '../src/analyze-map.js'
 import { applyAnalyzeState } from '../src/analyze-state.js'
 import { emptyAtlasState } from '../src/geometry.js'
-import { runRebuildPipeline, type Reconstruction } from '../src/rebuild-pipeline.js'
+import { runRebuildPipeline } from '../src/rebuild-pipeline.js'
 
-const blankLocations = '<state:locations></state:locations>'
-const invalidLocation = { locations: [{ id: 'dock', type: 'unsupported', name: 'North Dock' }] }
-const repairedLocation = { locations: { loc_rend: { dock: { name: 'North Dock' } } } }
+type Options = Parameters<typeof runRebuildPipeline>[0]
+type Checkpoint = Parameters<Options['save']>[0]
 const patch = (statePatch = {}, mapPatch = {}) => JSON.stringify({ statePatch, mapPatch })
+const stages = ['personal', 'simulation', 'map']
+const blank = () => ({ state: { sections: {} }, map: {...emptyAtlasState('rebuild-test'), updatedAt: '2026-01-01T00:00:00.000Z'} })
 
-function staged(stage: string, outputs: readonly string[], seed: Reconstruction = {
-  state: { sections: { locations: blankLocations } }, map: emptyAtlasState('rebuild-test'),
-}) {
-  const prompts: string[] = []
-  const journal: string[] = []
+function staged(outputs: readonly (string | Error)[], options: Partial<Options> = {}) {
+  const calls: { id: string; prompt: string; tokens: number }[] = []
+  const journal: Checkpoint[] = []
   const result = runRebuildPipeline({
-    key: 'rebuild-test', seed, saved: null, messages: [], background: '',
+    key: 'branch', seed: blank(), saved: null, messages: [], background: '',
     prepare: (base, proposal) => ({
       state: applyAnalyzeState(base.state, proposal.statePatch),
       map: applyAnalyzeMap(base.map, proposal.mapPatch),
     }),
-    generate: async (system, prompt) => {
+    generate: async (system, prompt, tokens) => {
       const id = system.split('\n')[0].replace('LumiAtlas Rebuild step: ', '')
-      if (id === stage) {
-        const output = outputs[prompts.length]
-        prompts.push(prompt)
-        if (output === undefined) throw new Error(`Unexpected generation for ${id}`)
-        return output
-      }
-      if (id === 'state:world-inventory') return patch({ world: { time: 'Dusk' } })
-      if (id === 'plans') return '{"sites":[]}'
-      return patch()
+      const reply = outputs[calls.length]
+      calls.push({ id, prompt, tokens })
+      if (reply instanceof Error) throw reply
+      if (reply === undefined) throw new Error(`Unexpected generation for ${id}`)
+      return reply
     },
-    save: async checkpoint => { journal.push(checkpoint.steps.at(-1)!.id) },
+    save: async checkpoint => { journal.push(checkpoint) },
     progress: () => {}, check: () => {}, shouldRetry: () => false,
+    ...options,
   })
-  return { result, prompts, journal }
+  return { result, calls, journal }
 }
 
-test('staged retry rejects Locations that validate to an empty no-op after invalid Locations', async () => {
-  const run = staged('state:locations', [patch(invalidLocation), patch({ locations: [{ id: 'dock', features: [] }] })])
-
-  await expect(run.result).rejects.toThrow(/state:locations: Correction.*statePatch\.locations/)
-  expect(run.prompts).toHaveLength(2)
-  expect(run.prompts[1]).toContain('Invalid locations[0].type')
-  expect(run.journal).toContain('state:world-inventory')
-  expect(run.journal).not.toContain('state:locations')
-})
-
-test('staged retry can repair a rejected location while keeping earlier validated state', async () => {
-  const run = staged('state:locations', [patch(invalidLocation), patch(repairedLocation)])
-
-  const result = await run.result
-  expect(run.prompts).toHaveLength(2)
-  expect(run.prompts[1]).toContain('Invalid locations[0].type')
-  expect(run.journal.filter(id => id === 'state:locations')).toEqual(['state:locations'])
-  expect(result.state.sections.locations).toContain('<id>dock</id><name>North Dock</name>')
-  expect(result.state.sections.world).toContain('<time>Dusk</time>')
-})
-
-test('staged retry cannot count an unchanged populated Locations section as a repair', async () => {
-  const seed = {
-    state: applyAnalyzeState({ sections: {} }, repairedLocation), map: emptyAtlasState('rebuild-test'),
-  }
-  const run = staged('state:locations', [patch(invalidLocation), patch(repairedLocation)], seed)
-
-  await expect(run.result).rejects.toThrow('Correction left statePatch.locations empty or unchanged')
-  expect(run.journal).not.toContain('state:locations')
-})
-
+const location = { locations: { loc_rend: { dock: { name: 'North Dock' } } } }
+const invalidLocation = { locations: [{ id: 'dock', type: 'unsupported', name: 'North Dock' }] }
 const region = { region: { currentTileId: 'dock', tiles: [{ id: 'dock', name: 'North Dock', x: 0 }] } }
 const invalidRegion = { region: { roads: [{ from: 'dock', to: 'missing' }] } }
-const regionSeed = (): Reconstruction => ({
-  state: { sections: {} }, map: applyAnalyzeMap(emptyAtlasState('rebuild-test'), region),
-})
 
-test.each([
-  { name: 'repeats the current tile', correction: { currentTileId: 'dock' } },
-  { name: 'changes labels but not geometry', correction: { name: 'Renamed region', tiles: [{ id: 'dock', name: 'Renamed dock' }] } },
-])('staged map retry rejects a correction that $name', async ({ correction }) => {
-  const run = staged('map:region', [patch({}, invalidRegion), patch({}, { region: correction })], regionSeed())
-
-  await expect(run.result).rejects.toThrow(/map:region: Correction.*mapPatch\.region/)
-  expect(run.prompts[1]).toContain('roads[0] (missing)')
-  expect(run.journal).toContain('map:local')
-  expect(run.journal).not.toContain('map:region')
-})
-
-test('staged map retry accepts a validated geometry change', async () => {
-  const run = staged('map:region', [patch({}, invalidRegion), patch({}, { region: { tiles: [{ id: 'dock', x: 10 }] } })], regionSeed())
-
+test('three groups receive every message and all lore, with validated names and anchors for the map', async () => {
+  const background = 'Opening lore ' + 'l'.repeat(52000) + ' end lore.'
+  const opening = 'First scene ' + 'x'.repeat(20000) + ' end scene.'
+  const run = staged([
+    patch({ entity_state: { Inez: { private: 'Personal-only secret' } } }),
+    patch({ ...location, offscreen_agendas: { Ben: { loc: 'Outer Quay', agenda: 'Private agenda' } } }),
+    patch({}, region),
+  ], { messages: [{ role: 'user', content: opening }, { role: 'assistant', content: 'Closing scene.' }], background })
   const result = await run.result
-  expect(run.prompts[1]).toContain('roads[0] (missing)')
-  expect(result.map.maps.region.tiles[0]?.x).toBe(10)
-  expect(run.journal.filter(id => id === 'map:region')).toEqual(['map:region'])
+  expect(run.calls.map(c => c.id)).toEqual(stages)
+  expect(run.journal.map(j => j.steps.map(s => s.id))).toEqual([stages.slice(0, 1), stages.slice(0, 2), stages])
+  for (const call of run.calls) {
+    expect(call.tokens).toBeGreaterThanOrEqual(16000)
+    expect(call.prompt).toContain(background)
+    expect(call.prompt).toContain(opening)
+    expect(call.prompt.indexOf('Closing scene.')).toBeGreaterThan(call.prompt.indexOf(opening))
+  }
+  expect(run.calls[1].prompt).toContain('Inez')
+  for (const anchor of ['Inez', 'Ben', 'Outer Quay', 'dock', 'North Dock']) expect(run.calls[2].prompt).toContain(anchor)
+  for (const secret of ['Personal-only secret', 'Private agenda']) expect(run.calls[2].prompt).not.toContain(secret)
+  expect(result.map.maps.region.currentTileId).toBe('dock')
 })
 
-test.each([
-  { defect: 'unknown key', stage: 'state:locations', first: patch({ ...invalidLocation, unknownSection: {} }),
-    scope: 'statePatch.locations', diagnostic: 'Unknown state section: unknownSection' },
-  { defect: 'missing mapPatch', stage: 'state:locations', first: JSON.stringify({ statePatch: invalidLocation }),
-    scope: 'statePatch.locations', diagnostic: 'Invalid unified state/map response' },
-  { defect: 'invalid statePatch', stage: 'map:region', first: patch([], invalidRegion),
-    scope: 'mapPatch.region', diagnostic: 'Invalid unified state/map response' },
-])('a malformed envelope ($defect) cannot drop the populated $scope from the retry', async ({ stage, first, scope, diagnostic }) => {
-  const run = staged(stage, [first, patch()])
+const ledgerStage = {
+  source: 'Established Ledger source', prompt: 'Return the Ledger receipt',
+  apply: (draft: Options['seed'], raw: string) => {
+    if (raw !== 'receipt' || !draft.map.maps.region.tiles.length) throw new Error('Invalid Ledger receipt')
+    return {...draft, state: {...draft.state, ledger: raw}}
+  },
+}
 
-  await expect(run.result).rejects.toThrow(`Correction omitted ${scope}`)
-  expect(run.prompts).toHaveLength(2)
-  expect(run.prompts[1]).toContain(diagnostic)
-  expect(run.prompts[1]).toContain(`Keep populated sections: ${scope}.`)
-  expect(run.journal).not.toContain(stage)
+test('the optional fourth stage applies its own contract after the map and replays on the same branch', async () => {
+  const run = staged([patch(), patch(), patch({}, region), 'receipt'], {ledgerStage, background: 'Full lore'})
+  expect((await run.result).state.ledger).toBe('receipt')
+  expect(run.calls.map(c => c.id)).toEqual([...stages, 'ledger'])
+  expect(run.calls[3].prompt).toContain(ledgerStage.prompt)
+  expect(run.calls[3].prompt).toContain(ledgerStage.source)
+  expect(run.calls[3].prompt).not.toContain('Full lore')
+  for (const c of run.calls.slice(0, 3)) expect(c.prompt).not.toContain(ledgerStage.source)
+  const saved = run.journal.at(-1)
+  const replay = staged([], {saved, ledgerStage})
+  expect(await replay.result).toEqual(await run.result)
+  expect(replay.calls).toHaveLength(0)
+  const branch = staged([patch(), patch(), patch()], {saved, key: 'other branch'})
+  expect((await branch.result).map.maps.region.tiles).toHaveLength(0)
+  expect(branch.calls.map(c => c.id)).toEqual(stages)
 })
 
-test('malformed but parseable response can be corrected without keeping out-of-scope keys', async () => {
-  const run = staged('state:locations', [patch(repairedLocation, { unmapped: { tiles: [{ id: 'dock' }] } }), patch(repairedLocation)])
+test.each([{ledgerStage}, {allowRetry: false}])('reserved calls are unavailable for a correction', async options => {
+  const run = staged([patch(), patch(invalidLocation)], options)
+  await expect(run.result).rejects.toThrow(/simulation:.*Invalid locations/)
+  expect(run.calls.map(c => c.id)).toEqual(['personal', 'simulation'])
+  expect(run.journal.at(-1)?.steps.map(s => s.id)).toEqual(['personal'])
+})
 
+test('generation and validation share a single retry across all stages', async () => {
+  const run = staged([new Error('Incomplete'), patch(), patch(invalidLocation)], {shouldRetry: () => true})
+  await expect(run.result).rejects.toThrow(/simulation:.*Invalid locations/)
+  expect(run.calls.map(c => c.id)).toEqual(['personal', 'personal', 'simulation'])
+})
+
+test('oversized input reports how to use the full source and does not fan out', async () => {
+  const run = staged([new Error('context_length_exceeded')], {shouldRetry: () => true})
+  await expect(run.result).rejects.toThrow(/larger context window/i)
+  expect(run.calls).toHaveLength(1)
+})
+
+test('a section repair retains valid siblings from the rejected response and journals the complete group', async () => {
+  const first = patch({ ...invalidLocation, world: {time:'Dusk'}, onscreen: {Ada: {move:'Wait'}} })
+  const run = staged([patch(), first, patch(location), patch()])
   const result = await run.result
-  expect(run.prompts[1]).toContain('Unknown map scale: unmapped')
-  expect(run.prompts[1]).toContain('Keep populated sections: statePatch.locations.')
+  expect(result.state.sections.world).toContain('<time>Dusk</time>')
+  expect(result.state.sections.onscreen).toContain('Ada')
   expect(result.state.sections.locations).toContain('<name>North Dock</name>')
-  expect(run.journal.filter(id => id === 'state:locations')).toEqual(['state:locations'])
+  expect(run.calls[2].prompt).toContain('Invalid locations[0].type')
+  const replay = staged([], {saved: run.journal.at(-1)})
+  expect(await replay.result).toEqual(result)
+})
+
+test.each([
+  {name:'omitted', reply:patch()},
+  {name:'normalizes to no content', reply:patch({locations:[{id:'dock',features:[]}]})},
+  {name:'unchanged', reply:patch(location)},
+])('a populated invalid scope cannot be repaired by $name output', async ({reply}) => {
+  const seed = {...blank(), state: applyAnalyzeState({sections:{}}, location)}
+  const first = JSON.stringify({statePatch: invalidLocation})
+  const run = staged([patch(), first, reply], {seed})
+  await expect(run.result).rejects.toThrow(/Correction.*statePatch\.locations/)
+  expect(run.journal).toHaveLength(1)
+})
+
+test.each([
+  {name:'omits the scale', repair: {}},
+  {name:'repeats the focus', repair:{ region: {currentTileId:'dock'} }},
+  {name:'changes only a label', repair:{ region: {tiles:[{id:'dock',name:'Renamed'}]} }},
+])('a malformed envelope cannot lose geometry through a repair that $name', async ({repair}) => {
+  const seed = {...blank(), map: applyAnalyzeMap(blank().map, region)}
+  const run = staged([patch(), patch(), patch([], invalidRegion), patch({}, repair)], {seed})
+  await expect(run.result).rejects.toThrow(/Correction.*mapPatch\.region/)
+  expect(run.journal.at(-1)?.steps.map(s => s.id)).toEqual(['personal','simulation'])
+})
+
+const home = {id:'home',name:'Home',tiles:[{id:'entry',name:'Entry'}]}
+test.each([{zones:[]}, {zones:[{...home, id:'elsewhere'}]}])('a correction must reconstruct the rejected inactive plan', async ({zones}) => {
+  const invalid = patch({}, {localZones:[{...home, tiles:[...home.tiles, {id:'hall',name:'Hall'}]}]})
+  const run = staged([patch(), patch(), invalid, patch({}, {localZones: zones})])
+  await expect(run.result).rejects.toThrow(/Correction.*mapPatch\.localZones/)
+  expect(run.journal).toHaveLength(2)
+})
+
+test('map repair may change geometry and retain an already validated inactive plan', async () => {
+  const seed = {...blank(), map: applyAnalyzeMap(blank().map, region)}
+  const run = staged([patch(), patch(), patch({}, {...invalidRegion, localZones:[home]}),
+    patch({}, {region:{tiles:[{id:'dock', x:10}]}})], {seed})
+  const result = await run.result
+  expect(result.map.maps.region.tiles[0].x).toBe(10)
+  expect(result.map.chartedZones?.map(z => z.id)).toEqual(['home'])
+})
+
+test('corrupted checkpoint invalidates its whole suffix, preserving the validated prefix', async () => {
+  const saved = {key:'branch', steps:[
+    {id:'personal',output:patch({entityMem:{Ada:['Remembered']}})},
+    {id:'simulation',output:patch(invalidLocation)}, {id:'map',output:patch({},region)},
+  ]}
+  const run = staged([patch(location), patch()], {saved})
+  const result = await run.result
+  expect(run.calls.map(c => c.id)).toEqual(['simulation','map'])
+  expect(result.state.sections.entityMem).toContain('Remembered')
+  expect(result.map.maps.region.tiles).toHaveLength(0)
+})
+
+test('all 18 sections survive a grouped rebuild with over 75k characters and no extra calls', async () => {
+  const body = 'Established detail. '.repeat(1900)
+  const personal = { entity_state:{Ada:{persona:body}}, entityMem:{Ada:['Ferry crossing']}, thoughts:{Ada:{tQ1:'Return'}},
+    dam:{'Ada→Ben':{intent:'Help'}}, pair:{'Ada↔Ben':{mode:'WARM'}}, inv:{items:{compass:{name:'Compass'}}} }
+  const simulation = { world:{loc:'Wharf'}, onscreen:{Ada:{move:'Wait'}}, offscreen_agendas:{Ben:{loc:'Bank'}}, ...location,
+    reputation:{Guild:{standing:'Trusted'}}, tracks:{main:'Return'}, arc:{info:'Cross'}, leads:{active_leads:{append:['Visit port']}},
+    chekhov:{chamber:{append:['Letter']}}, story_notes:{threads:body}, notebook:{ent:{append:['Tide out']}}, vent:{vent:'Wait'} }
+  const run = staged([patch(personal), patch(simulation), patch({}, {...region, localZones:[home]})])
+  const result = await run.result
+  expect(Object.keys(result.state.sections).sort()).toEqual([...Object.keys(personal), ...Object.keys(simulation)].sort())
+  expect(result.chars).toBeGreaterThan(75000)
+  expect(run.calls.map(c => c.id)).toEqual(stages)
+})
+
+test.each([
+  {stage:'personal', replies:[patch({onscreen:{Ada:{move:'Stay'}}})], key:'statePatch.onscreen'},
+  {stage:'simulation', replies:[patch(), patch({thoughts:{Ada:{tQ1:'Wait'}}})], key:'statePatch.thoughts'},
+  {stage:'map', replies:[patch(), patch(), patch({world:{loc:'Wharf'}})], key:'statePatch.world'},
+  {stage:'personal', replies:[JSON.stringify({statePatch:{},mapPatch:{},ledger:'reveal'})], key:'ledger'},
+])('$stage rejects writes outside its scope ($key)', async ({replies, key}) => {
+  await expect(staged(replies, {allowRetry:false}).result).rejects.toThrow(key)
+})
+
+test('a no-op geometry patch in a rejected envelope is not a validated sibling', async () => {
+  const seed = {...blank(), map: applyAnalyzeMap(blank().map, region)}
+  const run = staged([patch(), patch(), patch([], {region:{currentTileId:'dock'}}), patch()], {seed})
+  await expect(run.result).rejects.toThrow(/Correction.*mapPatch\.region/)
+})
+
+test('size limit applies to Ledger before its custom validator or journal', async () => {
+  const run = staged([patch(), patch(), patch({}, region), 'x'.repeat(1_000_000)], {ledgerStage})
+  await expect(run.result).rejects.toThrow(/ledger:.*exceeds/i)
+  expect(run.calls).toHaveLength(4)
+  expect(run.journal.at(-1)?.steps.map(s => s.id)).toEqual(stages)
+})
+
+test('a source change during the private journal write aborts before the next stage', async () => {
+  let stale = false
+  const run = staged([patch()], {save:async () => { stale = true }, check:() => { if (stale) throw new Error('Branch changed') }})
+  await expect(run.result).rejects.toThrow('Branch changed')
+  expect(run.calls).toHaveLength(1)
+})
+
+test('a combined map cannot consume a newly proposed inactive plan as its active local layer', async () => {
+  const run = staged([patch(), patch(), patch({}, {localZones:[home], local:{id:'home', currentTileId:'entry'}})], {allowRetry:false})
+  await expect(run.result).rejects.toThrow(/mapPatch\.localZones/)
+  expect(run.journal).toHaveLength(2)
 })

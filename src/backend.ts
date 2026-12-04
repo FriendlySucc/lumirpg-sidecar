@@ -3,7 +3,7 @@ import {
   cleanText,
   emptyAtlasState,
 } from './geometry.js'
-import { migrateLastInternalState, applyStateDelta, isEmptySection, type InternalState } from './internal-state.js'
+import { branchLedger, migrateLastInternalState, applyStateDelta, isEmptySection, type InternalState } from './internal-state.js'
 import { applyAnalyzeState, validateInventorySection } from './analyze-state.js'
 import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
@@ -11,6 +11,7 @@ import { sameMapZone } from './map-identity.js'
 import { assessGeneration, isReplacementGeneration, sameSourceRevision, type GenerationStart } from './generation-policy.js'
 import { buildRebuildPrompt, extractUnifiedDelta, REBUILD_SYSTEM_PROMPT } from './unified-prompt.js'
 import { needsStagedRebuild, REBUILD_PROTOCOL, runRebuildPipeline, SMALL_REBUILD_TOKENS, type Reconstruction } from './rebuild-pipeline.js'
+import { buildLedgerStage } from './rebuild-ledger.js'
 import { applyAnalyzeMap } from './analyze-map.js'
 import { ANALYZE_SYSTEM_PROMPT, EDIT_SYSTEM_PROMPT, prepareAtlasEdit, prepareAnalyze, finishAnalyze, turnStart, sameStoryInput, type StoryRevision } from './analyze-turn.js'
 import { encodeStoredState, decodeStoredState, type StoredStateV2 } from './state-storage.js'
@@ -502,7 +503,7 @@ export function prepareMessageText(raw: string): string {
   return raw
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<details\s+class=["']ldg-source["'][^>]*>[\s\S]*?<\/details>/gi, '')
+    .replace(/<details\b(?=[^>]*\bclass\s*=\s*(?:"[^"]*\bldg-source\b[^"]*"|'[^']*\bldg-source\b[^']*'))[^>]*>[\s\S]*?<\/details\s*>/gi, '')
     .replace(/<internal_states\b[^>]*>[\s\S]*?<\/internal_states\s*>/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -1121,6 +1122,15 @@ async function runAnalysis(
       const progress = (message: string) => emitStatus(rt.userId, rt.chatId, 'updating', message,
         fallbackState, effectiveConfig, origin, record.archives, record.internalState)
       const path = rebuildDraftPath(rt.chatId, prefix)
+      // Rebuild starts from the selected branch, not the last Atlas save. A
+      // later state-only envelope does not cancel an independently emitted Ledger.
+      const ledger = branchLedger(source)
+      if (ledger !== undefined) {
+        const {ledger: _old, ...state} = seed.state
+        seed = {...seed, state:ledger === null ? state : {...state,ledger}}
+      }
+      const ledgerStage = buildLedgerStage(seed.state.ledger)
+      let calls = 0
       const revision = reconstructionProfile(profile,effectiveConfig.reasoningMode)
       const key = revision ? createHash('sha256').update(JSON.stringify([REBUILD_PROTOCOL, source, context, player,
         revision, seed.state, seed.map.maps, seed.map.chartedZones])).digest('hex') : ''
@@ -1139,13 +1149,16 @@ async function runAnalysis(
       }
       const generateRebuild = async (system: string, prompt: string, tokens: number) => {
         await verifyConnection()
+        if (calls >= 4) throw new Error('Rebuild reached its four-call limit. Previous Atlas kept.')
+        calls++
         const result = await generate(profile,system,prompt,tokens)
         await verifyConnection()
         return result
       }
       await verifyConnection()
-      if (saved?.key !== key && !needsStagedRebuild(input, context, priorSize)) {
-        const prompt = buildRebuildPrompt(input, seed.map, seed.state, player, context)
+      if (!ledgerStage && saved?.key !== key && !needsStagedRebuild(input, context, priorSize)) {
+        const {ledger: _ledger, ...stateOnly} = seed.state
+        const prompt = buildRebuildPrompt(input, seed.map, stateOnly, player, context)
         let repairing = false
         try {
           const raw = await generateRebuild(REBUILD_SYSTEM_PROMPT, prompt, SMALL_REBUILD_TOKENS)
@@ -1169,7 +1182,7 @@ async function runAnalysis(
       if (revision) usedDraft = path
       else progress('Rebuild will use bounded steps, but cannot resume with this connection configuration.')
       const result = await runRebuildPipeline({key, messages:input, background:context, playerName:player, seed, saved,
-        resumable:Boolean(revision),
+        resumable:Boolean(revision), ledgerStage, allowRetry:calls === 0,
         prepare:(base, proposal) => applyRebuildProposal(base, proposal, true),
         generate:generateRebuild,
         save:async draft => { if (revision) await writeRebuildJson(rt,path,draft) }, progress, check,
