@@ -522,7 +522,7 @@ var SECTION_CONTAINERS = {
   chekhov: ["chamber", "locked", "fired"]
 };
 var SECTION_SCALAR_CHILDREN = {
-  arc: ["info", "timeline", "ki", "sho", "ten", "ketsu"],
+  arc: ["info", "timeline", "ki", "sho", "ten", "ketsu", "phase", "next", "spine"],
   tracks: ["main"]
 };
 function sectionRoot(section, name) {
@@ -583,6 +583,9 @@ function missingAgendaFields(row) {
   return missing;
 }
 
+// src/story-simulation.ts
+var CHEKHOV_MOVE_FORMAT = `For statePatch.chekhov, use locked/chamber/fired indexed lists to add or edit text, plus optional "move":[{"from":"locked","index":0,"to":"chamber"}] (or chamber → fired). Indices refer to the prior snapshot. Optional "text" replaces the moved bullet's text, e.g. to record how it paid off. Do not also edit that source index or append a new copy. No arbitrary deletes.`;
+
 // src/analyze-state.ts
 function textRuns(xml, node) {
   const runs = [];
@@ -629,6 +632,7 @@ entityMem: witness → string array; read all visible facts, write only new ones
 The indexed lists below read as arrays. Write an object per indexed list: current 0-based index string → updated item, optional "append" → new items. Never send the array itself. Example: {"leads":{"active_leads":{"1":"Found Ada","append":["Check log"]}},"tracks":{"track":{"append":["Ferry | open"]}}}.
 ${Object.entries(LISTS).map(([name, lists]) => `${name} lists: ${Object.keys(lists).join(" ")}`).join(`
 `)}
+${CHEKHOV_MOVE_FORMAT}
 Only present sections/fields are shown. Opaque legacy list slots are null (do not edit); other unmodeled content is retained privately.`;
 function directTextRuns(xml, node) {
   let start = node.openEnd;
@@ -1666,6 +1670,9 @@ function renderTracks(root, container) {
 function renderArc(root, container) {
   const fields = [
     ["info", "ARC OVERVIEW"],
+    ["phase", "CURRENT PHASE"],
+    ["next", "NEXT PLAYABLE BEAT"],
+    ["spine", "GM PLAN"],
     ["timeline", "TIMELINE"],
     ["ki", "KI · 起"],
     ["sho", "SHŌ · 承"],
@@ -1695,7 +1702,7 @@ function renderChekhov(root, container) {
   const groups = [
     ["chamber", "◉ CHAMBER"],
     ["locked", "\uD83D\uDD12 LOCKED"],
-    ["fired", "✦ FIRED THIS TURN"]
+    ["fired", "✦ FIRED / RESOLVED"]
   ];
   let matched = false;
   for (const [tag, title] of groups) {

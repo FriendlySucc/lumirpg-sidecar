@@ -847,8 +847,14 @@ function applyRebuildProposal({state:seedState,map:baseMap}: Reconstruction,
     if ('offscreen_agendas' in parsed.statePatch || state.sections.offscreen_agendas !== seedState.sections.offscreen_agendas) validateOffscreenAgendas(state, seedState)
     return {state,map:applyAnalyzeMap(baseMap,parsed.mapPatch)}
   }
-  const { inv, locations, ...rest } = parsed.statePatch
+  const { inv, locations, arc, chekhov, ...rest } = parsed.statePatch
   let nextInternalState = applyStateDelta(seedState, rest)
+  for (const [key, value] of Object.entries({arc, chekhov})) {
+    if (value === undefined) continue
+    const sparse = value && typeof value === 'object' && !Array.isArray(value) &&
+      !['ops','operations'].some(op => Object.hasOwn(value, op))
+    nextInternalState = sparse ? applyAnalyzeFields(nextInternalState, {[key]:value}) : applyStateDelta(nextInternalState, {[key]:value})
+  }
   if (locations !== undefined) {
     const legacy = typeof locations === 'string' || (locations && typeof locations === 'object' &&
       ['ops', 'operations'].some(key => Object.hasOwn(locations, key)))

@@ -26,11 +26,11 @@ ${SECTIONS.map(name => `<state:${name}></state:${name}>`).join('\n')}
 </internal_states>`
 
 test('RP receives private agenda as narrator-only continuity, not a discovery', () => {
-  const result = offloadPrompt([{role:'user', content:'I wait.'}], '<internal_states><state:offscreen_agendas><ent_off><name>Ada</name><agenda>Count crates</agenda></ent_off></state:offscreen_agendas></internal_states>')
+  const result = offloadPrompt([{role:'user', __isChatHistory:true, content:'I wait for Ada.'}], '<internal_states><state:offscreen_agendas><ent_off><name>Ada</name><agenda>Count crates</agenda></ent_off></state:offscreen_agendas></internal_states>')
   const reference = result.messages.at(-1)?.content
   expect(reference).toContain('Count crates')
-  expect(reference).toContain('narrator-only')
-  expect(reference).toContain('not player knowledge')
+  expect(reference).toContain('Private NPC')
+  expect(reference).toContain('not events or shared knowledge')
 })
 
 function localPrompts(): Array<{ name: string; content: string; role: 'system' | 'user' | 'assistant'; enabled: boolean }> | undefined {
@@ -136,11 +136,11 @@ describe('prompt offload', () => {
     const injected = result.messages[result.messages.length - 1]
     expect(injected.role).toBe('system')
     expect(injected.content).not.toContain(state)
-    expect(injected.content).toContain('&lt;internal_states&gt;')
-    expect(injected.content).toContain('&lt;loc&gt;Market&lt;/loc&gt;')
-    expect(injected.content).toMatch(/do not.*(?:output|emit|repeat)/i)
+    expect(injected.content).not.toContain('&lt;internal_states&gt;')
+    expect(injected.content).toContain('loc: "Market"')
+    expect(injected.content).toMatch(/do not.*(?:print|output|emit|repeat)/i)
     expect(injected.content).toMatch(/(?:knowledge|know|access)/i)
-    expect(result.breakdown).toEqual([{ messageIndex: result.messages.length - 1, name: 'LumiAtlas stored state context' }])
+    expect(result.breakdown).toEqual([{ messageIndex: result.messages.length - 1, name: 'LumiAtlas scene brief' }])
     expect(messages[1].content).toBe(template)
   })
 
@@ -304,7 +304,7 @@ describe('prompt offload', () => {
     const injected = result.messages[result.messages.length - 1]
     expect(injected.role).toBe('system')
     expect(injected.content).toContain('<lumiatlas_reference_data>')
-    expect(injected.content).toContain('&lt;loc&gt;Market&lt;/loc&gt;')
+    expect(injected.content).toContain('loc: "Market"')
   })
 
   test('accepts <audio> field inside <state:world> when offloading and returns breakdown attribution', () => {
@@ -313,8 +313,8 @@ describe('prompt offload', () => {
     const result = offloadPrompt(messages, worldWithAudio)
     expect(result.compatible).toBe(true)
     expect(result.reason).toBe('offloaded')
-    expect(result.breakdown).toEqual([{ messageIndex: 1, name: 'LumiAtlas stored state context' }])
-    expect(result.messages[1].content).toContain('&lt;audio&gt;Evening bells and footsteps&lt;/audio&gt;')
+    expect(result.breakdown).toEqual([{ messageIndex: 1, name: 'LumiAtlas scene brief' }])
+    expect(result.messages[1].content).toContain('audio: "Evening bells and footsteps"')
   })
 
   test('without a canonical state it fails closed without changing the prompt', async () => {

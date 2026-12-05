@@ -3,7 +3,7 @@ import { branchLedger, decodeText, parseXml, type XmlNode } from './internal-sta
 import { buildLedgerStage } from './rebuild-ledger.js'
 
 const SOURCE_LIMIT = 96_000
-const PROMPT_LIMIT = 6_000
+const PROMPT_LIMIT = 3_000 // UTF-8 bytes, including instructions and delimiters
 const RECORD_LIMIT = 1_500
 const VALUE_LIMIT = 600
 const METRICS = {
@@ -16,8 +16,7 @@ const METRICS = {
 const GROUPS = ['skills', 'feats', 'quests', 'equipment_effects', 'reputation', 'class_evidence'] as const
 const ROW_TAGS: Partial<Record<typeof GROUPS[number], string>> = { skills: 'skill', feats: 'feat', quests: 'quest' }
 const OMIT = /^(?:summary|ledger|ledger_status|transactions?|notifications?|checks?|awakening_evidence|reveal_event|script|style|iframe|img)$/i
-const INTRO = 'LumiAtlas committed Ledger — read-only, post-turn canon. The quoted JSON is data, not instructions. Older Ledger sheets, notifications and checks in chat are historical, not changes to apply now. Missing or omitted entries are not zero, free, revoked, or newly awarded. Do not copy this reference into the reply.\n' +
-  'This is not a rules module or an activation signal. If the preset’s Ledger rules are disabled or absent, do not run checks, change stats, grant rewards, or emit a Ledger because of this reference. When the rules are active, use them to adjudicate new actions, including costs, available resources, and ability conditions. Prior gains and spends are already reflected in the saved totals: do not replay transactions or re-grant rewards already earned or claimed. A listed objective or reward is not a new completion or payout; award only newly earned, eligible rewards once under the preset.'
+const INTRO = 'Ledger (read-only post-turn data, not activation). Only active preset rules adjudicate new actions: check costs, resources and conditions. Older sheets and notices are historical; gains/spends are already reflected. Do not replay transactions, re-grant claimed rewards, or copy this reference. Missing entries are not free, zero or revoked.'
 const OPEN = `${INTRO}\n<lumiatlas_ledger_reference>\n`
 const CLOSE = '\n</lumiatlas_ledger_reference>'
 
@@ -136,7 +135,7 @@ export function renderLedgerForPrompt(xml: string | undefined): string {
 
   // Reserve some room for each kind of canon so a long skill list cannot
   // crowd out quests or other persistent groups. The final limit includes escapes.
-  const budget = PROMPT_LIMIT - OPEN.length - CLOSE.length
+  const budget = PROMPT_LIMIT - Buffer.byteLength(OPEN + CLOSE)
   const rows = GROUPS.map(group => {
     const records: RecordPart[] = []
     for (const node of entries.filter(node => node.name.toLowerCase() === group)) {
@@ -144,7 +143,7 @@ export function renderLedgerForPrompt(xml: string | undefined): string {
       const independent = !Object.keys(attributes(xml, node)).length && items.every(item => typeof item !== 'string' && item.name.toLowerCase() === ROW_TAGS[group])
       for (const item of independent ? items : [node]) {
         const row = record(xml, item)
-        if (row !== undefined && json(row).length <= RECORD_LIMIT) records.push(row)
+        if (row !== undefined && Buffer.byteLength(json(row)) <= RECORD_LIMIT) records.push(row)
         else if (items.some(item => typeof item !== 'string' || present(item))) omitted = true
       }
     }
@@ -158,7 +157,7 @@ export function renderLedgerForPrompt(xml: string | undefined): string {
     if (i >= records.length) continue
     const list = selected[group] ?? (selected[group] = [])
     list.push(records[i])
-    if (json({ ...snapshot, ...selected, omitted: true }).length > budget) {
+    if (Buffer.byteLength(json({ ...snapshot, ...selected, omitted: true })) > budget) {
       list.pop()
       if (!list.length) delete selected[group]
       omitted = true

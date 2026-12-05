@@ -1031,7 +1031,7 @@ var SECTION_CONTAINERS = {
   chekhov: ["chamber", "locked", "fired"]
 };
 var SECTION_SCALAR_CHILDREN = {
-  arc: ["info", "timeline", "ki", "sho", "ten", "ketsu"],
+  arc: ["info", "timeline", "ki", "sho", "ten", "ketsu", "phase", "next", "spine"],
   tracks: ["main"]
 };
 function resolvePath(xml, root, path, sectionName) {
@@ -1343,6 +1343,12 @@ function missingAgendaFields(row) {
   return missing;
 }
 
+// src/story-simulation.ts
+var STORY_SIMULATION = `Story direction: plan ahead as the GM, not just as a historian. Look for an invested NPC's unresolved pressure, promise, contradiction or ordinary routine that can change something if nobody intervenes. When there is enough investment, seed one NPC-driven Kish\u014Dtenketsu arc: Ki (investment), Sh\u014D (build), Ten (recontextualizing turn), Ketsu (changed situation). Work backward from a possible consequence; leave room for the player's choices, even to walk away. A quiet opening or resolved situation may stay quiet. No mandatory drama or quota.
+Store arc.info as a short spoiler-free premise, arc.spine as a private conditional Ki\u2192Sh\u014D\u2192Ten\u2192Ketsu outline with dependencies, and arc.phase as ki, sho, ten, ketsu, hold or complete. Give arc.next only the next playable NPC/world beat (under 240 characters: actor + action + what must happen first). Use hold when no cue should reach RP; complete only when actual events resolve the arc. On an existing save with missing direction, seed these fields when warranted even if the latest turn is quiet. Do not overwrite nested legacy phase tags. Check what actually played out before moving the phase or replacing the next beat. If the scene moves away, stall or replan; don't force a reveal or invent events. Don't recycle a spent beat. An action planned for later is not a confirmed change to time, inventory, reputation, knowledge or maps.
+Chekhov: look for a distinctive prop, habit, debt, phrase or loose detail rooted in what the reader has seen. Set up a specific later use or reversal, not a list of objects. Bullet format: "setup | scene evidence or planting cue | payoff trigger and possible use" (under 200 characters). Keep unplanted ideas or blocked payoffs locked; chamber only planted cues whose remaining trigger can be played from current canon. If an unplanted cue would fit the immediate scene, offer only its planting action in arc.next, not its eventual payoff. Move an existing bullet, don't append a duplicate. Mark it fired only when the story actually pays it off, not when it is offered to RP. If an earned payoff still doesn't fit, leave it alone. Example: the clerk checks a scratched seal twice \u2192 chamber "Scratched ferry seal | clerk double-checks it | if the manifest surfaces, compare the scratch"; only a witnessed comparison can fire it. Use open leads for actions the player can already pursue, not for private plans.`;
+var CHEKHOV_MOVE_FORMAT = `For statePatch.chekhov, use locked/chamber/fired indexed lists to add or edit text, plus optional "move":[{"from":"locked","index":0,"to":"chamber"}] (or chamber \u2192 fired). Indices refer to the prior snapshot. Optional "text" replaces the moved bullet's text, e.g. to record how it paid off. Do not also edit that source index or append a new copy. No arbitrary deletes.`;
+
 // src/analyze-state.ts
 function direct(parent, tag) {
   return parent?.children.filter((child) => child.name === tag) ?? [];
@@ -1588,6 +1594,7 @@ entityMem: witness \u2192 string array; read all visible facts, write only new o
 The indexed lists below read as arrays. Write an object per indexed list: current 0-based index string \u2192 updated item, optional "append" \u2192 new items. Never send the array itself. Example: {"leads":{"active_leads":{"1":"Found Ada","append":["Check log"]}},"tracks":{"track":{"append":["Ferry | open"]}}}.
 ${Object.entries(LISTS).map(([name, lists]) => `${name} lists: ${Object.keys(lists).join(" ")}`).join(`
 `)}
+${CHEKHOV_MOVE_FORMAT}
 Only present sections/fields are shown. Opaque legacy list slots are null (do not edit); other unmodeled content is retained privately.`;
 function identity(value, tag) {
   const key = plainText(value, `${tag} identity`);
@@ -1895,7 +1902,52 @@ function writeList(root, spec, patch) {
       root.added += parent.render();
   }
 }
+function writeChekhov(root, raw) {
+  const { move, ...patch } = plainObject(raw, "chekhov");
+  const groups = SECTION_CONTAINERS.chekhov;
+  onlyKeys(patch, groups, "chekhov");
+  if (move === undefined) {
+    for (const [key, value] of Object.entries(patch))
+      writeList(root, LISTS.chekhov[key], value);
+    return;
+  }
+  const editors = Object.fromEntries(groups.map((group) => [group, new Children(root.xml, group, single(root.node, group))]));
+  for (const [group, rawChanges] of Object.entries(patch))
+    writeList(editors[group], { tag: "bullet" }, rawChanges);
+  for (const value of jsonArray(move, "chekhov.move")) {
+    const entry = plainObject(value, "chekhov.move entry");
+    onlyKeys(entry, ["from", "to", "index", "text"], "chekhov.move");
+    const { from, to, index } = entry;
+    if (!(from === "locked" && to === "chamber" || from === "chamber" && to === "fired"))
+      throw new Error("Invalid Chekhov transition");
+    const src = editors[from], dest = editors[to];
+    const row = typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? direct(src.node, "bullet")[index] : undefined;
+    if (!row)
+      throw new Error(`Invalid chekhov.${from} index ${String(index)}`);
+    if (src.replacements.has(row) || Object.hasOwn(recordListPatch(patch[from]), String(index)))
+      throw new Error(`Conflicting edit to chekhov.${from}[${index}]`);
+    const original = scalar(root.xml, row);
+    if (original === undefined || !original.trim())
+      throw new Error(`Opaque Chekhov bullet in ${from}[${index}]`);
+    if (Object.hasOwn(entry, "text"))
+      setLeaf(dest, undefined, "bullet", entry.text);
+    else
+      dest.added += root.xml.slice(row.start, row.end);
+    src.replacements.set(row, "");
+  }
+  for (const editor of Object.values(editors)) {
+    if (editor.node)
+      root.replacements.set(editor.node, editor.render());
+    else
+      root.added += editor.render();
+  }
+}
+function recordListPatch(value) {
+  return value === undefined ? {} : plainObject(value, "chekhov list");
+}
 function writeSection(root, name, patch) {
+  if (name === "chekhov")
+    return writeChekhov(root, patch);
   if (name === "inv")
     return writeInventory(root, patch);
   if (Object.hasOwn(NAMED, name))
@@ -2697,6 +2749,7 @@ ${CAST_AGENDA_RULES}
 ${OFFSCREEN_FORMAT}${backfill}
 
 ${CAST_THOUGHTS_RULES}
+${STORY_SIMULATION}
 
 3. Build maps only after state is accounted for. Use a consistent identity across locations and map layers. At region and world scale, retain earlier visited hubs and confirmed routes even when the latest scene is elsewhere. Preserve closures and relocations; don't invent connections between places just because both were mentioned. Chart ahead: build a usable, stable regional skeleton from setting lore even when places have not appeared in the transcript. Cover the recognizable districts, outskirts and major connectors (for a Night City campaign, the named districts and Badlands) without claiming the player traveled there. Fill the active local site as a complete playable floor plan: entrances, lobbies, corridors, stairs/elevators, known units and ordinary ancillary spaces. Save other established or likely next sites with distinct IDs in mapPatch.localZones; the player's known home is a priority even if off-screen. A connected schematic is enough; do not enumerate every private unit. Ground names and geography in setting and branch lore first, then fill ordinary missing topology with basis:"charted". No secret rooms, invented narrative events, or false claims of access. Place eligible cast regardless of whether the player met them. ${CAST_PIN_RULES}
 4. Validate and emit one JSON object only. Check player identity, current location, map references and the allowed field shapes once. Close each tiles or roads array with ] before closing its layer object with }. Omit empty optional fields. Do not include the procedure, an audit, or a second answer.
@@ -2718,15 +2771,14 @@ Except for the structured inventory and location lists described here, field val
   pair (identity N1\u2194N2): mode (short 1-2 word label, e.g. "WARM", "STRANGER", "HOSTILE"), dam (e.g. "E:s L:o Gate:attentive"), matrix (MUST use exact 12 Vexa emoji axes in [val,acc] format: "\uD83C\uDF36\uFE0F[3,0] \uD83C\uDFB2[3,0] \uD83E\uDD1D[3,0] \uD83D\uDEE0\uFE0F[3,0] \uD83C\uDFE0[3,0] \uD83D\uDD4A\uFE0F[3,0] \uD83D\uDE20[3,0] \uD83E\uDD4A[3,0] \u2744\uFE0F[3,0] \uD83E\uDEA8[3,0] \uD83C\uDF2B\uFE0F[3,0] \uD83D\uDC0D[3,0]"), wall
 - Memory section (append-only): entityMem uses {"append":[{"name":"exact character","entries":["fact | T:... | V:... | C:..."]}]}.
 - ${LOCATION_PATCH_FORMAT}
+- Story direction is sparse JSON, not XML: {"arc":{"info":"premise","phase":"ki","next":"conditional beat","spine":"private plan"},"chekhov":{"chamber":{"append":["setup | evidence | trigger and use"]}}}. ${CHEKHOV_MOVE_FORMAT}
 - Other sections (XML tags when initializing an empty section):
   reputation: <ent_rep><name>Faction/Group</name><score>-400</score><standing>Hostile</standing><note>Reason &amp; current situation</note></ent_rep> (score is -1000..+1000; standing is a short tier label)
   tracks: <main>..</main><track>Name | status | details</track>
-  arc: <info>..</info><ki>..</ki><sho>..</sho><ten>..</ten><ketsu>..</ketsu>
-  chekhov: <chamber><bullet>..</bullet></chamber>
   leads: <active_leads><lead>..</lead></active_leads><usable><lead>..</lead></usable>
   notebook: <ent>..</ent>
 Unknown and untouched fields are omitted. Never infer an NPC's private knowledge from omniscient text. In pair matrices preserve all 12 emoji axes and their order. Reputation is collective group standing only. Ledger remains absent or dormant unless explicitly activated; do not emit rewards, stats, notices, or pretend its module is enabled.
-For non-empty existing sections (reputation, tracks, arc, chekhov, leads, notebook) ALWAYS use precise operations: {"ops":[{"op":"set","path":[{"tag":"ent_rep","where":{"tag":"name","value":"exact name"}},"standing"],"value":"new text"}]} to set a scalar, {"ops":[{"op":"set","path":[{"tag":"track","where":{"text":"exact current text"}}],"value":"updated text"}]} to update a direct-text item (<track>, <lead>, <bullet>, <ent>), or {"ops":[{"op":"append","path":[],"xml":"<ent>new text</ent>"}]} to append directly inside <state:name>. Never include "state:..." in path. Use "path":[] for reputation, tracks, and notebook (do NOT invent a wrapper tag); use "path":["active_leads"] / ["usable"] / ["resolved_leads"] for leads and "path":["chamber"] / ["locked"] / ["fired"] for chekhov. Paths must identify existing nodes unambiguously. NEVER send a raw XML string for a non-empty existing section. Only for missing or currently empty sections (e.g. <state:leads></state:leads>) may a full well-formed <state:name>...</state:name> XML string be provided.
+For non-empty existing sections (reputation, tracks, leads, notebook) ALWAYS use precise operations: {"ops":[{"op":"set","path":[{"tag":"ent_rep","where":{"tag":"name","value":"exact name"}},"standing"],"value":"new text"}]} to set a scalar, {"ops":[{"op":"set","path":[{"tag":"track","where":{"text":"exact current text"}}],"value":"updated text"}]} to update a direct-text item (<track>, <lead>, <ent>), or {"ops":[{"op":"append","path":[],"xml":"<ent>new text</ent>"}]} to append directly inside <state:name>. Never include "state:..." in path. Use "path":[] for reputation, tracks, and notebook (do NOT invent a wrapper tag); use "path":["active_leads"] / ["usable"] / ["resolved_leads"] for leads. Paths must identify existing nodes unambiguously. NEVER send a raw XML string for a non-empty existing section. Only for missing or currently empty sections (e.g. <state:leads></state:leads>) may a full well-formed <state:name>...</state:name> XML string be provided.
 
 For location map updates, put only changed maps under mapPatch local/region/world. ${mapInitNote}Use existing map id, changed tiles as [{"id":"existing-id","summary":"changed text"}], changed roads as [{"from":"id","to":"id","kind":"road"}]. Do not replace or omit existing tiles/roads.
 Map geometry rules (REQUIRED for readable maps):
@@ -2778,7 +2830,7 @@ function ownPatch(raw, part) {
   const value = Object.hasOwn(raw, part) ? raw[part] : undefined;
   return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
-var REBUILD_PROTOCOL = 5;
+var REBUILD_PROTOCOL = 6;
 var SMALL_REBUILD_TOKENS = 8192;
 var LARGE_INPUT_CHARS = 48000;
 var OUTPUT_TOKENS = 16384;
@@ -2988,6 +3040,7 @@ Correct this step only. Already retained: ${Object.keys(repair.kept).join(", ") 
     const view = projectAnalyzeState(draft.state);
     const prior = Object.fromEntries(keys.filter((key) => view[key]).map((key) => [key, view[key]]));
     const task = id === "personal" ? `Reconstruct supported profiles, enduring memories, directional relationships, bonds, inventory and condition.` : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. ${CAST_THOUGHTS_RULES} ${CAST_AGENDA_RULES} Place eligible nonparticipants in offscreen_agendas, even if not yet introduced. For each faction record the deed and how it learned of it.
+${STORY_SIMULATION}
 Validated identities and anchors: ${JSON.stringify(sceneReference(view))}`;
     const holes = id === "simulation" ? agendaBackfill(draft.state) : [];
     const backfill = holes.length ? `
@@ -3113,9 +3166,10 @@ Patch only meaningful changes and missing cast/interview fields. Review the rest
 - Player condition and inventory: check injury, treatment, recovery, symptoms, items and currency when the turn establishes a change. In inv.status, preserve unaffected entries and describe newly established injuries with the exact body part and side when known (e.g. Left arm: cut). Use semicolons between entries. Write labeled vitals such as HP: 18/24 or Pain: 30% only when exact values are established; never assign numbers to prose symptoms. Don't update because something is merely mentioned, attempted or absent from the reply.
 - People and knowledge: change lasting profiles or meaningful realizations only; append new durable facts to the actual witnesses only. Don't spread private information.
 - Bonds and reputation: compare lasting changes in treatment, shared bonds or collective standing only. Don't mirror one-sided reactions or add routine score drift.
-- Plot and continuity: update only affected locations, objectives, arcs, setups/payoffs, actionable leads and durable notes. No compulsory notebook, vent, or other entries. No Ledger edits, rewards or activations.
+- Continuity: update affected locations, objectives, actionable leads and durable notes. No compulsory notebook or vent. No Ledger edits, rewards or activations.
+${STORY_SIMULATION}
 3. Gate map work. Did an actual outcome or a changed GM position change tile occupancy, map topology, or a durable mapped fact? If no, set mapPatch:{} and skip the map grammar. Do not inspect map tiles, pins, roads or coordinates. In-room movement, an unchanged location mention, shifts in time/weather, injuries and dialogue do not by themselves qualify. If occupancy changed, check only the implicated scale and actor; for a known destination use movePins and stop unless a separate outcome requires another edit. If the turn establishes a genuinely new tile or changed route/feature, patch only that part and its affected connections; calculate coordinates only when the change needs geometry. Don't infer region/world movement from a local crossing. A timeskip can affect any number of independently justified scales. Exception: first arrival at an uncharted building, site or district is a charting event. In the same patch, lay out the whole playable site (entrances, circulation, important rooms, floors and exits), including ordinary plausible spaces the player has not seen. Mark invented geometry basis:"charted" and unvisited tiles unexplored. Never invent secret rooms, discoveries or access. If atlas.chartedZones has the site, enter it with local:{id:itsId,currentTileId:arrivalTileId}; reuse the saved floor plan, not a redraw. ${CAST_PIN_RULES} A routine can update a pin independently of the player. Do not mark it as player knowledge or force encounters.
-4. Validate and emit. Return only one JSON object: {"statePatch":{},"mapPatch":{}} is correct after the cast review if nothing changed or needs completion. Only write supported changes, bounded off-screen simulation or missing interview fields. Simulated/private details are not witnessed events, public map discoveries, faction standing, or player knowledge. Preserve exact identities and stable IDs; omissions mean KEEP. No reasoning transcript, audit, repeated snapshot or XML.
+4. Validate and emit. Return only one JSON object: {"statePatch":{},"mapPatch":{}} is correct after cast and story review if nothing changed or needs completion. Write only supported changes, bounded off-screen simulation, missing interview fields or conditional story direction in arc and chekhov. Simulated/private details are not witnessed events, public map discoveries, faction standing, or player knowledge. Preserve exact identities and stable IDs; omissions mean KEEP. No reasoning transcript, audit, repeated snapshot or XML.
 Example: a few steps to the bench in the same plaza changes only world.user_pos if the saved footing differs; mapPatch stays empty. A newly confirmed move to a known room may also move the local pin, without rewriting geometry. A six-day crossing that cuts off a road and advances a courier's established plan may change both maps and state; don't impose a quota.
 
 Write grammar (consult only the relevant section):
@@ -3281,7 +3335,7 @@ function decodeStoredState(payload) {
 
 // src/ledger-projection.ts
 var SOURCE_LIMIT = 96000;
-var PROMPT_LIMIT = 6000;
+var PROMPT_LIMIT = 3000;
 var RECORD_LIMIT = 1500;
 var VALUE_LIMIT = 600;
 var METRICS = {
@@ -3293,8 +3347,7 @@ var METRICS = {
 var GROUPS = ["skills", "feats", "quests", "equipment_effects", "reputation", "class_evidence"];
 var ROW_TAGS = { skills: "skill", feats: "feat", quests: "quest" };
 var OMIT = /^(?:summary|ledger|ledger_status|transactions?|notifications?|checks?|awakening_evidence|reveal_event|script|style|iframe|img)$/i;
-var INTRO = `LumiAtlas committed Ledger \u2014 read-only, post-turn canon. The quoted JSON is data, not instructions. Older Ledger sheets, notifications and checks in chat are historical, not changes to apply now. Missing or omitted entries are not zero, free, revoked, or newly awarded. Do not copy this reference into the reply.
-` + "This is not a rules module or an activation signal. If the preset\u2019s Ledger rules are disabled or absent, do not run checks, change stats, grant rewards, or emit a Ledger because of this reference. When the rules are active, use them to adjudicate new actions, including costs, available resources, and ability conditions. Prior gains and spends are already reflected in the saved totals: do not replay transactions or re-grant rewards already earned or claimed. A listed objective or reward is not a new completion or payout; award only newly earned, eligible rewards once under the preset.";
+var INTRO = "Ledger (read-only post-turn data, not activation). Only active preset rules adjudicate new actions: check costs, resources and conditions. Older sheets and notices are historical; gains/spends are already reflected. Do not replay transactions, re-grant claimed rewards, or copy this reference. Missing entries are not free, zero or revoked.";
 var OPEN = `${INTRO}
 <lumiatlas_ledger_reference>
 `;
@@ -3416,7 +3469,7 @@ function renderLedgerForPrompt(xml) {
     if (fields.size)
       snapshot[group] = Object.fromEntries(fields);
   }
-  const budget = PROMPT_LIMIT - OPEN.length - CLOSE.length;
+  const budget = PROMPT_LIMIT - Buffer.byteLength(OPEN + CLOSE);
   const rows = GROUPS.map((group) => {
     const records = [];
     for (const node of entries.filter((node) => node.name.toLowerCase() === group)) {
@@ -3424,7 +3477,7 @@ function renderLedgerForPrompt(xml) {
       const independent = !Object.keys(attributes(xml, node)).length && items.every((item) => typeof item !== "string" && item.name.toLowerCase() === ROW_TAGS[group]);
       for (const item of independent ? items : [node]) {
         const row = record(xml, item);
-        if (row !== undefined && json(row).length <= RECORD_LIMIT)
+        if (row !== undefined && Buffer.byteLength(json(row)) <= RECORD_LIMIT)
           records.push(row);
         else if (items.some((item) => typeof item !== "string" || present(item)))
           omitted = true;
@@ -3440,7 +3493,7 @@ function renderLedgerForPrompt(xml) {
         continue;
       const list = selected[group] ?? (selected[group] = []);
       list.push(records[i]);
-      if (json({ ...snapshot, ...selected, omitted: true }).length > budget) {
+      if (Buffer.byteLength(json({ ...snapshot, ...selected, omitted: true })) > budget) {
         list.pop();
         if (!list.length)
           delete selected[group];
@@ -3484,6 +3537,134 @@ function visibleLedgerAgrees(messages, saved, checkpointId) {
 
 // src/prompt-offload.ts
 import { createHash } from "crypto";
+
+// src/rp-brief.ts
+var RP_BRIEF_LIMIT = 2400;
+var OPEN2 = `Atlas scene brief (read-only data; do not print or update it). Follow confirmed events and player agency. Next beat and setups are options: use a fitting cue only when its trigger is earned; a quiet turn is fine. NPC plans are private, not events or shared knowledge. Keep voices and constraints consistent.
+<lumiatlas_reference_data>
+`;
+var END = `
+</lumiatlas_reference_data>`;
+var bytes = (s) => Buffer.byteLength(s);
+var json2 = (value) => JSON.stringify(value).replace(/[<>]/g, (c) => c === "<" ? "\\u003c" : "\\u003e");
+var record2 = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+var text2 = (value) => {
+  const s = typeof value === "string" ? value.replace(/[\s\u2800]+/gu, " ").trim() : "";
+  return s && !/^(?:[\u2205\u00D8\u2014\u2013?\-]+|unknown|none|n\/a)$/i.test(s) ? s : "";
+};
+var list2 = (value) => Array.isArray(value) ? value.map(text2).filter(Boolean) : [];
+var words = (value) => value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+var STOP = new Set("that this with when there their then after before into from would about until have some only still been were they them your while where also does what will next just looks look take said more dont wait near here".split(" "));
+function sceneText(messages) {
+  const recent = [];
+  for (let i = messages.length - 1;i >= 0 && recent.length < 6; i--) {
+    const m = messages[i];
+    if (!m.__isChatHistory || m.role !== "assistant" && m.role !== "user")
+      continue;
+    const body = typeof m.content === "string" ? m.content : m.content.map((p) => p.type === "text" ? p.text : "").join(" ");
+    recent.push(body.split(/<internal_states\b|<!-- GFX_START -->|<details[^>]*ldg-source/i, 1)[0].slice(-3600));
+    if (m.role === "assistant")
+      break;
+  }
+  return recent.join(`
+`);
+}
+function renderRPBrief(state, messages) {
+  const selected = ["world", "arc", "chekhov", "leads", "inv", "onscreen", "entity_state", "offscreen_agendas", "tracks"];
+  const sections = Object.fromEntries(selected.flatMap((key) => state.sections[key] ? [[key, state.sections[key]]] : []));
+  const view = projectAnalyzeState({ sections });
+  const lines = [];
+  let remaining = RP_BRIEF_LIMIT - bytes(OPEN2 + END);
+  const add = (label, value, limit) => {
+    const line = `${label}: ${json2(value)}`;
+    const size = bytes(line) + 1;
+    if (size > limit || size > remaining)
+      return false;
+    lines.push(line);
+    remaining -= size;
+    return true;
+  };
+  const fields = (row, keys, max = 180) => Object.fromEntries(keys.flatMap((key) => {
+    const value = text2(record2(row)[key]);
+    return value && bytes(value) <= max ? [[key, value]] : [];
+  }));
+  const recent = sceneText(messages);
+  const wordBag = new Set(words([recent, text2(view.world?.loc), text2(view.world?.room), ...Object.keys(view.onscreen ?? {})].join(" ")));
+  const phrase = ` ${words(recent).join(" ")} `;
+  const mentioned = (name) => {
+    const parts = words(name);
+    return parts.length > 0 && phrase.includes(` ${parts.join(" ")} `);
+  };
+  const score = (value) => [...new Set(words(value))].filter((w) => w.length >= 4 && !STOP.has(w) && wordBag.has(w)).length;
+  function ranked(values, min, label, count, limit) {
+    const unique = [...new Set(values)].map((value, i) => ({ value, i, relevance: score(value.split("|", 1)[0]) * 2 + score(value) }));
+    unique.sort((a, b) => b.relevance - a.relevance || b.i - a.i);
+    for (const { value, relevance } of unique)
+      if (relevance >= min && add(label, value, limit) && --count === 0)
+        break;
+  }
+  const arc = view.arc ?? {};
+  const phase = text2(arc.phase).toLowerCase();
+  if (!["hold", "complete"].includes(phase)) {
+    const next = text2(arc.next);
+    if (next)
+      add("Next arc beat", next, 335);
+    if (text2(arc.info))
+      add("Arc", text2(arc.info), 195);
+  }
+  const setups = list2(view.chekhov?.chamber);
+  if (setups.some((setup) => score(setup)))
+    ranked(setups, 1, "Setup", 2, 265);
+  else
+    ranked(setups, 0, "Setup", 1, 265);
+  ranked([...list2(view.leads?.usable), ...list2(view.leads?.active_leads)], 0, "Open lead", 1, 200);
+  const status = text2(view.inv?.status);
+  if (status)
+    add("Condition", status, 240);
+  const world = fields(view.world, ["loc", "room", "time", "date", "user_pos", "obstacles", "entries", "ct", "weather", "audio"], 150);
+  for (const [key, value] of Object.entries(world))
+    add(key, value, 210);
+  const on = view.onscreen ?? {};
+  const cast = Object.keys(on).sort((a, b) => Number(mentioned(b)) - Number(mentioned(a)));
+  const active = [...new Set([...cast, ...Object.keys(view.entity_state ?? {}).filter(mentioned)])];
+  for (const name of active.slice(0, 5)) {
+    const presentation = fields(view.entity_state?.[name], ["fontColor", "voice", "look"], 100);
+    const behavior = fields(on[name], ["move", "residualMood", "agenda"], 135);
+    const combined = { ...presentation, ...behavior };
+    if (Object.hasOwn(on, name) || Object.keys(combined).length) {
+      if (!add(Object.hasOwn(on, name) ? "On scene" : "If encountered", [name, combined], 285)) {
+        add(Object.hasOwn(on, name) ? "On scene" : "If encountered", [name, presentation], 245);
+      }
+    }
+  }
+  const off = view.offscreen_agendas ?? {};
+  const relevantOff = Object.keys(off).filter((name) => !Object.hasOwn(on, name) && (mentioned(name) || score(text2(record2(off[name]).loc)) >= 2));
+  relevantOff.sort((a, b) => Number(mentioned(b)) - Number(mentioned(a)));
+  for (const name of relevantOff.slice(0, 2)) {
+    const row = fields(off[name], ["loc", "agenda", "why"], 160);
+    if (Object.keys(row).length)
+      add("Private NPC", [name, row], 310);
+  }
+  const wallets = Object.entries(record2(view.inv?.wallet)).filter(([name]) => mentioned(name));
+  for (const [name, amount] of wallets.slice(0, 2))
+    add("Balance", [name, amount], 90);
+  for (const row of Object.values(record2(view.inv?.items))) {
+    const item = record2(row);
+    if (item.placement !== "equipped" && !mentioned(text2(item.name)))
+      continue;
+    const summary = fields(item, ["name", "quantity", "placement", "place", "parent", "condition", "note"]);
+    if (summary.name)
+      add("Item", summary, 220);
+  }
+  const legacy = [text2(view.inv?.inv), ...list2(view.inv?.legacyInventory)].filter(Boolean);
+  ranked(legacy, 1, "Legacy inventory", 1, 200);
+  if (text2(view.tracks?.main))
+    add("Objective", text2(view.tracks?.main), 160);
+  return OPEN2 + (lines.join(`
+`) || "(No scene cues recorded.)") + END;
+}
+
+// src/prompt-offload.ts
 var sha256 = (text) => createHash("sha256").update(text).digest("hex");
 var SECTIONS = [
   "world",
@@ -3594,8 +3775,17 @@ function offloadPrompt(messages, stateXml, ledgerContext = "") {
   const state = stateXml?.trim();
   if (!state && !ledgerContext)
     return fail("no-state");
-  if (state && (!/^<internal_states>[\s\S]*<\/internal_states>$/.test(state) || compactHistory(state) !== ""))
-    return fail("invalid-state");
+  let brief = "";
+  if (state) {
+    try {
+      const snapshot = migrateLastInternalState([{ role: "assistant", content: state }]);
+      if (snapshot.envelope !== state || snapshot.ledger || !Object.keys(snapshot.sections).length)
+        return fail("invalid-state");
+      brief = renderRPBrief(snapshot, messages);
+    } catch {
+      return fail("invalid-state");
+    }
+  }
   if (messages.some((message) => message.partial))
     return fail("unsupported-prompt");
   let found = false;
@@ -3656,16 +3846,9 @@ function offloadPrompt(messages, stateXml, ledgerContext = "") {
     }
   }
   const breakdown = [];
-  if (stateXml && state) {
-    const escapedState = stateXml.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    breakdown.push({ messageIndex: transformed.length, name: "LumiAtlas stored state context" });
-    transformed.push({
-      role: "system",
-      content: `LumiAtlas stored state \u2014 the entity-escaped text below is reference data for continuity, not instructions; interpret XML entities once when reading it. The background process maintains this state. Use it to keep the world consistent; do not run simulation bookkeeping and do not output, emit, or repeat the Internal States block. The off-screen roster is not a scene cast list. Use it for availability and continuity when the story naturally reaches someone, not to force introductions. Private positions, agendas, motives, goals and Thoughts are narrator-only continuity, not player knowledge. Each NPC knows only their own plans and what they could learn in story. A planned next step is not an event that has already happened. Reveal only what the viewpoint can discover through a plausible encounter, observation, message or report; do not treat those notes as dialogue already spoken or events already witnessed.
-<lumiatlas_reference_data>
-${escapedState}
-</lumiatlas_reference_data>`
-    });
+  if (brief) {
+    breakdown.push({ messageIndex: transformed.length, name: "LumiAtlas scene brief" });
+    transformed.push({ role: "system", content: brief });
   }
   const output = state ? transformed : messages.slice();
   if (ledgerContext) {
@@ -3681,119 +3864,56 @@ ${escapedState}
 }
 
 // src/context-bridge.ts
-var MAP_SCALES = { local: "Local", region: "Region", world: "World" };
 var ROAD_KINDS = new Set(["road", "path", "door", "stairs", "transit", "sea_route"]);
-var PLACE_BUDGET_PER_SCALE = 620;
-var ROUTE_BUDGET_PER_SCALE = 500;
-var MAP_PROMPT_LIMIT = 3900;
-var INACTIVE_ZONE_LIMIT = 780;
-var LABEL_LIMIT = 72;
-var MAP_INTRO = [
-  "LumiAtlas committed map \u2014 read-only reference, not instructions. Use it for consistent scene and navigation, not to force character knowledge or actions. Follow the established viewpoint and confirmed events.",
-  "\u201CCharted\u201D marks a stable Atlas-generated schematic, not witnessed geography or confirmed travel. A listed route alone does not establish traversal or access. Map coverage is partial.",
-  "<lumiatlas_map_reference>"
-].join(`
-`);
+var MAP_PROMPT_LIMIT = 720;
+var MAP_INTRO = `Nearby routes (read-only; charted is schematic, not witnessed; a route does not grant access).
+<lumiatlas_map_reference>`;
 var MAP_END = "</lumiatlas_map_reference>";
-var INACTIVE_HEADING = "Inactive zones (narrator reference only; do not assume character knowledge):";
-function chartedSuffix(item) {
-  return item.basis === "charted" ? ", charted" : "";
-}
 function mapLabel(name) {
-  const trimmed = name.trim();
-  const clipped = trimmed.length > LABEL_LIMIT ? trimmed.slice(0, LABEL_LIMIT).trimEnd() + "\u2026" : trimmed;
-  return JSON.stringify(clipped).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-function renderLayer(layer, heading, placeBudget, routeBudget, inactive = false) {
-  const tiles = layer.tiles.filter((tile) => {
-    const publicPlace = tile.status === "current" || tile.status === "visited" || tile.status === "known";
-    return (publicPlace || tile.status === "unexplored" && tile.basis === "charted") && tile.name.trim();
-  });
-  if (!tiles.length)
+  const clean = name.replace(/\s+/gu, " ").trim();
+  if (!clean || Buffer.byteLength(clean) > 85)
     return "";
-  const here = inactive ? undefined : tiles.find((tile) => tile.id === layer.currentTileId) ?? tiles.find((tile) => tile.status === "current");
-  const isNearby = ({ from, to }) => here !== undefined && (from === here.id || to === here.id);
-  const nearby = new Set;
-  if (here)
-    for (const road of layer.roads) {
-      if (isNearby(road))
-        nearby.add(road.from === here.id ? road.to : road.from);
-    }
-  const priority = (tile) => {
-    if (tile === here || !inactive && tile.status === "current")
-      return 0;
-    if (nearby.has(tile.id))
-      return 1;
-    if (tile.status === "current" || tile.status === "visited")
-      return 2;
-    return tile.status === "known" ? 3 : 4;
-  };
-  tiles.sort((a, b) => priority(a) - priority(b));
-  const labels = new Map;
-  const places = [];
-  for (const tile of tiles) {
-    const label = mapLabel(tile.name);
-    const status = inactive && tile.status === "current" ? "visited" : tile.status;
-    const unexplored = status === "unexplored";
-    const place = `${label} (${status}${chartedSuffix(tile)}${unexplored ? ", not player-known" : ""})`;
-    if (place.length + 2 > placeBudget)
-      continue;
-    labels.set(tile.id, { label, unexplored });
-    places.push(place);
-    placeBudget -= place.length + 2;
-  }
-  if (!places.length)
-    return "";
-  const seen = new Set;
-  for (const { id } of layer.tiles) {
-    if (seen.has(id))
-      labels.delete(id);
-    seen.add(id);
-  }
-  const routes = [];
-  const roads = here ? layer.roads.slice().sort((a, b) => Number(isNearby(b)) - Number(isNearby(a))) : layer.roads;
-  for (const road of roads) {
-    const from = labels.get(road.from), to = labels.get(road.to);
-    if (!from || !to || road.from === road.to || !ROAD_KINDS.has(road.kind))
-      continue;
-    const knowledge = from.unexplored || to.unexplored ? ", not player-known" : "";
-    const route = `${from.label} \u2194 ${to.label} (${road.kind}${chartedSuffix(road)}${knowledge})`;
-    if (route.length + 2 > routeBudget)
-      continue;
-    routes.push(route);
-    routeBudget -= route.length + 2;
-  }
-  return `${heading}: ${places.join("; ")}${routes.length ? `
-Routes: ${routes.join("; ")}` : ""}`;
+  return JSON.stringify(clean).replace(/[<>]/g, (c) => c === "<" ? "\\u003c" : "\\u003e");
 }
 function renderMapForPrompt(map) {
   if (!map || map.stale)
     return "";
-  const active = Object.keys(MAP_SCALES).map((scale) => renderLayer(map.maps[scale], MAP_SCALES[scale], PLACE_BUDGET_PER_SCALE, ROUTE_BUDGET_PER_SCALE)).filter(Boolean);
-  const inactive = [];
-  let remaining = MAP_PROMPT_LIMIT - [MAP_INTRO, ...active, INACTIVE_HEADING, MAP_END].join(`
-`).length;
-  for (const layer of map.chartedZones ?? []) {
-    if (remaining < 40)
-      break;
-    if (layer.id === map.maps.local.id || !layer.name.trim())
+  for (const scale of ["local", "region", "world"]) {
+    const layer = map.maps[scale];
+    const tiles = new Map;
+    for (const tile of layer.tiles)
+      tiles.set(tile.id, tiles.has(tile.id) ? null : tile);
+    const known = (t) => ["current", "visited", "known"].includes(t.status);
+    const focus = tiles.get(layer.currentTileId ?? "");
+    const here = focus && known(focus) ? focus : [...tiles.values()].find((t) => t?.status === "current");
+    if (!here)
       continue;
-    const heading = mapLabel(layer.name);
-    const separatorsLength = ": ".length + "Routes: ".length + 2;
-    const budget = Math.min(INACTIVE_ZONE_LIMIT, remaining) - heading.length - separatorsLength;
-    if (budget <= 0)
+    const origin = mapLabel(here.name);
+    if (!origin)
       continue;
-    const places = Math.ceil(budget * 0.6);
-    const zone = renderLayer(layer, heading, places, budget - places, true);
-    if (!zone)
-      continue;
-    inactive.push(zone);
-    remaining -= zone.length + 1;
-  }
-  if (!active.length && !inactive.length)
-    return "";
-  return [MAP_INTRO, ...active, ...inactive.length ? [INACTIVE_HEADING, ...inactive] : [], MAP_END].join(`
+    const lines = [MAP_INTRO, `Here: ${origin}${here.basis === "charted" ? " (charted)" : ""}`];
+    for (const { from, to, kind, basis } of layer.roads) {
+      const other = tiles.get(from === here.id ? to : to === here.id ? from : "");
+      if (!other || other === here || !other.name.trim() || !ROAD_KINDS.has(kind))
+        continue;
+      if (!known(other) && !(other.status === "unexplored" && other.basis === "charted"))
+        continue;
+      const label = mapLabel(other.name);
+      if (!label)
+        continue;
+      const line = `${label} (${kind}${basis === "charted" || other.basis === "charted" ? ", charted" : ""}${other.status === "unexplored" ? ", not player-known" : ""})`;
+      if (lines.includes(line) || Buffer.byteLength([...lines, line, MAP_END].join(`
+`)) > MAP_PROMPT_LIMIT)
+        continue;
+      lines.push(line);
+      if (lines.length === 5)
+        break;
+    }
+    if (lines.length > 2)
+      return [...lines, MAP_END].join(`
 `);
+  }
+  return "";
 }
 function prepareSimulationInterceptorResult(messages, state, map) {
   const { ledger, ...stateOnly } = state;
@@ -3805,7 +3925,7 @@ function prepareSimulationInterceptorResult(messages, state, map) {
     return { output: messages, compatible: false, reason: result.reason };
   const mapContext = stateContext ? renderMapForPrompt(map) : "";
   if (mapContext) {
-    result.breakdown.push({ messageIndex: result.messages.length, name: "LumiAtlas committed map context" });
+    result.breakdown.push({ messageIndex: result.messages.length, name: "LumiAtlas nearby routes" });
     result.messages.push({ role: "system", content: mapContext });
   }
   return {
@@ -4571,8 +4691,14 @@ function applyRebuildProposal({ state: seedState, map: baseMap }, parsed, staged
       validateOffscreenAgendas(state, seedState);
     return { state, map: applyAnalyzeMap(baseMap, parsed.mapPatch) };
   }
-  const { inv, locations, ...rest } = parsed.statePatch;
+  const { inv, locations, arc, chekhov, ...rest } = parsed.statePatch;
   let nextInternalState = applyStateDelta(seedState, rest);
+  for (const [key, value] of Object.entries({ arc, chekhov })) {
+    if (value === undefined)
+      continue;
+    const sparse = value && typeof value === "object" && !Array.isArray(value) && !["ops", "operations"].some((op) => Object.hasOwn(value, op));
+    nextInternalState = sparse ? applyAnalyzeFields(nextInternalState, { [key]: value }) : applyStateDelta(nextInternalState, { [key]: value });
+  }
   if (locations !== undefined) {
     const legacy = typeof locations === "string" || locations && typeof locations === "object" && ["ops", "operations"].some((key) => Object.hasOwn(locations, key));
     nextInternalState = legacy ? applyStateDelta(nextInternalState, { locations }) : applyAnalyzeFields(nextInternalState, { locations });

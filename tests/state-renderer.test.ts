@@ -37,6 +37,12 @@ describe('native Vexa GFX state renderers', () => {
     return container
   }
 
+  test('Arc shows the next playable beat separately from the private outline', () => {
+    const panel = render('arc', '<state:arc><phase>sho</phase><next>Wait for the ferry.</next><spine>Ki → Shō → Ten → Ketsu</spine></state:arc>')
+    const rows = [...panel.querySelectorAll('.la-flat-panel')].map(row => row.textContent)
+    expect(rows).toEqual(['CURRENT PHASEsho', 'NEXT PLAYABLE BEATWait for the ferry.', 'GM PLANKi → Shō → Ten → Ketsu'])
+  })
+
   test('GM agenda maps the saved fields and lists activities in recorded order', () => {
     const raw = `<state:offscreen_agendas><ent_off><name>Ada</name><loc>Old quay</loc>
       <agenda>- Now: Check the log, twice.\n• Next: Wait for &lt;signal&gt; • If late: Return.</agenda>

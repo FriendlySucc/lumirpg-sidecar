@@ -3,6 +3,17 @@ import { applyAnalyzeState, projectAnalyzeState, validateOffscreenAgendas } from
 import { migrateLastInternalState, renderStateForPrompt, STATE_SECTIONS } from '../src/internal-state.js'
 import { encodeStoredState, decodeStoredState } from '../src/state-storage.js'
 
+test('the same setup moves from locked to chamber to fired without a replayable duplicate', () => {
+  const current = applyAnalyzeState({sections:{}}, {chekhov:{locked:{append:['Brass key | let Ada hand it over before it can open the archive']}}})
+  const unlocked = applyAnalyzeState(current, {chekhov:{move:[{from:'locked',index:0,to:'chamber'}]}})
+  const fired = applyAnalyzeState(unlocked, {chekhov:{move:[{from:'chamber',index:0,to:'fired',text:'Brass key | opened the archive when Ada used it'}]}})
+  expect(projectAnalyzeState(unlocked).chekhov).toEqual({locked:[],chamber:['Brass key | let Ada hand it over before it can open the archive']})
+  expect(projectAnalyzeState(decodeStoredState(encodeStoredState(fired))).chekhov).toEqual({locked:[],chamber:[],fired:['Brass key | opened the archive when Ada used it']})
+  expect(() => applyAnalyzeState(fired,{chekhov:{move:[{from:'fired',index:0,to:'chamber'}]}})).toThrow(/transition/i)
+  expect(() => applyAnalyzeState(current,{chekhov:{move:[{from:'locked',index:0,to:'chamber'},{from:'locked',index:0,to:'chamber'}]}})).toThrow(/conflict/i)
+  expect(projectAnalyzeState(current).chekhov.locked).toHaveLength(1)
+})
+
 test('legacy item and wallet markup survives unrelated and structured patches', () => {
   const xml = '<state:inv><items><item>Brass compass</item></items><wallet>40 Crowns</wallet></state:inv>'
   const current = {sections:{inv:xml}}

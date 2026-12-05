@@ -456,7 +456,7 @@ const SECTION_CONTAINERS: Record<string, readonly string[]> = {
 }
 
 const SECTION_SCALAR_CHILDREN: Record<string, readonly string[]> = {
-  arc: ['info', 'timeline', 'ki', 'sho', 'ten', 'ketsu'],
+  arc: ['info', 'timeline', 'ki', 'sho', 'ten', 'ketsu', 'phase', 'next', 'spine'],
   tracks: ['main'],
 }
 

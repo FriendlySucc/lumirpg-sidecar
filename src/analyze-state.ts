@@ -5,6 +5,7 @@ import {
 import { INVENTORY_FORMAT, ITEM_FIELDS, ITEM_CATEGORIES, ITEM_PLACEMENTS } from './inventory-contract.js'
 
 import { OFFSCREEN_FORMAT, missingAgendaFields } from './offscreen-agenda.js'
+import { CHEKHOV_MOVE_FORMAT } from './story-simulation.js'
 
 type Json = string | null | Json[] | View
 interface View { [key: string]: Json }
@@ -239,6 +240,7 @@ Roster move: destination only, e.g. {"offscreen_agendas":{"Kris Lyons":{"$from":
 entityMem: witness → string array; read all visible facts, write only new ones: {"entityMem":{"Ada":["Saw the ferry | T:dawn | V:sight | C:sure"]}}.
 The indexed lists below read as arrays. Write an object per indexed list: current 0-based index string → updated item, optional "append" → new items. Never send the array itself. Example: {"leads":{"active_leads":{"1":"Found Ada","append":["Check log"]}},"tracks":{"track":{"append":["Ferry | open"]}}}.
 ${Object.entries(LISTS).map(([name, lists]) => `${name} lists: ${Object.keys(lists).join(' ')}`).join('\n')}
+${CHEKHOV_MOVE_FORMAT}
 Only present sections/fields are shown. Opaque legacy list slots are null (do not edit); other unmodeled content is retained privately.`
 
 function identity(value: string | undefined, tag: string): string {
@@ -526,7 +528,44 @@ function writeList(root: Children, spec: List, patch: unknown): void {
   }
 }
 
+function writeChekhov(root: Children, raw: unknown): void {
+  const {move, ...patch} = plainObject(raw, 'chekhov')
+  const groups = SECTION_CONTAINERS.chekhov
+  onlyKeys(patch, groups, 'chekhov')
+  if (move === undefined) {
+    for (const [key, value] of Object.entries(patch)) writeList(root, LISTS.chekhov[key], value)
+    return
+  }
+  // All indices address original rows, even when several move at once.
+  const editors = Object.fromEntries(groups.map(group => [group, new Children(root.xml, group, single(root.node, group))]))
+  for (const [group, rawChanges] of Object.entries(patch)) writeList(editors[group], {tag:'bullet'}, rawChanges)
+  for (const value of jsonArray(move, 'chekhov.move')) {
+    const entry = plainObject(value, 'chekhov.move entry')
+    onlyKeys(entry, ['from','to','index','text'], 'chekhov.move')
+    const {from, to, index} = entry
+    if (!((from === 'locked' && to === 'chamber') || (from === 'chamber' && to === 'fired'))) throw new Error('Invalid Chekhov transition')
+    const src = editors[from], dest = editors[to]
+    const row = typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? direct(src.node, 'bullet')[index] : undefined
+    if (!row) throw new Error(`Invalid chekhov.${from} index ${String(index)}`)
+    if (src.replacements.has(row) || Object.hasOwn(recordListPatch(patch[from]), String(index))) throw new Error(`Conflicting edit to chekhov.${from}[${index}]`)
+    const original = scalar(root.xml, row)
+    if (original === undefined || !original.trim()) throw new Error(`Opaque Chekhov bullet in ${from}[${index}]`)
+    if (Object.hasOwn(entry, 'text')) setLeaf(dest, undefined, 'bullet', entry.text)
+    else dest.added += root.xml.slice(row.start, row.end)
+    src.replacements.set(row, '')
+  }
+  for (const editor of Object.values(editors)) {
+    if (editor.node) root.replacements.set(editor.node, editor.render())
+    else root.added += editor.render()
+  }
+}
+
+function recordListPatch(value: unknown): Record<string, unknown> {
+  return value === undefined ? {} : plainObject(value, 'chekhov list')
+}
+
 function writeSection(root: Children, name: string, patch: unknown): void {
+  if (name === 'chekhov') return writeChekhov(root, patch)
   if (name === 'inv') return writeInventory(root, patch)
   if (Object.hasOwn(NAMED, name)) return writeNamed(root, patch, NAMED[name])
   if (name === 'locations') {

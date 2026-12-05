@@ -6,6 +6,7 @@ import { ANALYZE_MAP_FORMAT } from './analyze-map.js'
 import type { PromptMessage } from './prompt.js'
 import { isEmptySection, STATE_SECTIONS, type InternalState } from './internal-state.js'
 import { extractUnifiedDelta } from './unified-prompt.js'
+import { STORY_SIMULATION } from './story-simulation.js'
 
 type Proposal = ReturnType<typeof extractUnifiedDelta>
 
@@ -22,7 +23,7 @@ function ownPatch(raw: Record<string, unknown>, part: keyof Proposal): Record<st
 
 export interface Reconstruction { state: InternalState; map: AtlasState }
 interface Checkpoint { key: string; steps: {id: string; output: string}[] }
-export const REBUILD_PROTOCOL = 5
+export const REBUILD_PROTOCOL = 6
 export const SMALL_REBUILD_TOKENS = 8192
 const LARGE_INPUT_CHARS = 48_000
 const OUTPUT_TOKENS = 16_384
@@ -240,7 +241,7 @@ export async function runRebuildPipeline(options: PipelineOptions): Promise<Reco
     const prior = Object.fromEntries(keys.filter(key => view[key]).map(key => [key, view[key]]))
     const task = id === 'personal'
       ? `Reconstruct supported profiles, enduring memories, directional relationships, bonds, inventory and condition.`
-      : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. ${CAST_THOUGHTS_RULES} ${CAST_AGENDA_RULES} Place eligible nonparticipants in offscreen_agendas, even if not yet introduced. For each faction record the deed and how it learned of it.\nValidated identities and anchors: ${JSON.stringify(sceneReference(view))}`
+      : `Rebuild the current scene, both rosters, locations, faction standings, plots and notes. Only scene participants belong onscreen. ${CAST_THOUGHTS_RULES} ${CAST_AGENDA_RULES} Place eligible nonparticipants in offscreen_agendas, even if not yet introduced. For each faction record the deed and how it learned of it.\n${STORY_SIMULATION}\nValidated identities and anchors: ${JSON.stringify(sceneReference(view))}`
     const holes = id === 'simulation' ? agendaBackfill(draft.state) : []
     const backfill = holes.length ? `\nIncomplete off-screen records to finish: ${JSON.stringify(holes)}` : ''
     const notes = id === 'simulation' ? offscreenNotesReference(projectOffscreenNotes(draft.state.sections.offscreen_agendas).notes) : ''

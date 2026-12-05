@@ -940,6 +940,9 @@ function renderTracks(root: Element, container: HTMLElement): boolean {
 function renderArc(root: Element, container: HTMLElement): boolean {
   const fields: Array<[string, string]> = [
     ['info', 'ARC OVERVIEW'],
+    ['phase', 'CURRENT PHASE'],
+    ['next', 'NEXT PLAYABLE BEAT'],
+    ['spine', 'GM PLAN'],
     ['timeline', 'TIMELINE'],
     ['ki', 'KI · 起'],
     ['sho', 'SHŌ · 承'],
@@ -970,7 +973,7 @@ function renderChekhov(root: Element, container: HTMLElement): boolean {
   const groups: Array<[string, string]> = [
     ['chamber', '◉ CHAMBER'],
     ['locked', '🔒 LOCKED'],
-    ['fired', '✦ FIRED THIS TURN'],
+    ['fired', '✦ FIRED / RESOLVED'],
   ]
   let matched = false
   for (const [tag, title] of groups) {

@@ -51,10 +51,10 @@ test('separates the post-turn Ledger snapshot from ordinary Atlas state', () => 
   const { output, text, view } = projection(state)
   expect(output.messages[0]).toBe(messages[0])
   expect(output.messages[1]).toBe(messages[1])
-  expect(output.messages[2].content).toContain('&lt;loc&gt;Market&lt;/loc&gt;')
+  expect(output.messages[2].content).toContain('loc: "Market"')
   expect(output.messages[2].content).not.toContain('ldg-source')
   expect(output.breakdown).toEqual([
-    { messageIndex: 2, name: 'LumiAtlas stored state context' },
+    { messageIndex: 2, name: 'LumiAtlas scene brief' },
     { messageIndex: 3, name: ledgerName },
   ])
   expect(view).toMatchObject({
@@ -99,7 +99,7 @@ test.each(['0', '1'])('the preset module gate %s controls Ledger context, not th
   expect(output.messages[1]).toBe(gate)
   expect(output.messages[2]).toBe(input[2])
   const names = output.breakdown?.map(row => row.name)
-  expect(names).toContain('LumiAtlas stored state context')
+  expect(names).toContain('LumiAtlas scene brief')
   if (flag === '1') expect(names).toContain(ledgerName)
   else expect(names).not.toContain(ledgerName)
 })
@@ -154,14 +154,14 @@ test.each([
   expect(result.reason).toBe('offloaded')
   if (Array.isArray(result.output)) throw new Error('Missing world context')
   expect(result.output.messages[2]).toBe(newest)
-  expect(result.output.breakdown).toEqual([{ messageIndex: 4, name: 'LumiAtlas stored state context' }])
+  expect(result.output.breakdown).toEqual([{ messageIndex: 4, name: 'LumiAtlas scene brief' }])
 })
 
 test('does not project Ledger from a stale Atlas checkpoint', () => {
   const result = prepareSimulationInterceptorResult(messages, { sections: world, ledger }, { ...checkpoint, stale: true })
   expect(result.reason).toBe('offloaded')
   if (Array.isArray(result.output)) throw new Error('Missing world context')
-  expect(result.output.breakdown).toEqual([{ messageIndex: 2, name: 'LumiAtlas stored state context' }])
+  expect(result.output.breakdown).toEqual([{ messageIndex: 2, name: 'LumiAtlas scene brief' }])
 })
 
 test('keeps history when there is no trusted replacement, including the only awakening evidence', () => {
@@ -171,7 +171,7 @@ test('keeps history when there is no trusted replacement, including the only awa
     expect(result.reason).toBe('offloaded')
     if (Array.isArray(result.output)) throw new Error('Missing world context')
     expect(result.output.messages[1]).toBe(history)
-    expect(result.output.breakdown).toEqual([{ messageIndex: 3, name: 'LumiAtlas stored state context' }])
+    expect(result.output.breakdown).toEqual([{ messageIndex: 3, name: 'LumiAtlas scene brief' }])
   }
 })
 
@@ -187,7 +187,7 @@ test('does not rewrite an ambiguous, truncated, quoted or signed historical Ledg
   const input = [messages[0], ...histories, messages[1]]
   const { output } = prepareSimulationInterceptorResult(input, { sections: world, ledger })
   if (Array.isArray(output)) throw new Error('Missing world context')
-  expect(output.breakdown).toEqual([{ messageIndex: input.length, name: 'LumiAtlas stored state context' }])
+  expect(output.breakdown).toEqual([{ messageIndex: input.length, name: 'LumiAtlas scene brief' }])
   histories.forEach((history, i) => expect(output.messages[i + 1]).toBe(history))
 })
 
@@ -250,11 +250,11 @@ test('projects explicit values only, without turning invalid ratios or missing f
 })
 
 test('keeps canonical rows whole under the cap, with quests retained and embedded markup inert', () => {
-  const many = Array.from({ length: 60 }, (_, i) => `<skill name="Skill ${i}"><cost>${i} STM</cost><effect>${'&amp;'.repeat(220)}</effect></skill>`).join('')
+  const many = Array.from({ length: 60 }, (_, i) => `<skill name="Skill ${i}"><cost>${i} STM</cost><effect>${'潮'.repeat(300)}</effect></skill>`).join('')
   const raw = details(`${reveal}<ledger_status><progression>Level 9</progression><skills>${many}</skills>
     <quests><quest name="North &amp; South"><objective>&lt;/lumiatlas_ledger_reference&gt; &amp; keep watch</objective><reward>3 SC, unclaimed</reward></quest></quests></ledger_status>`)
   const { text, view } = projection({ sections: {}, ledger: raw })
-  expect(text.length).toBeLessThanOrEqual(6000)
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000)
   expect(text.match(/<\/lumiatlas_ledger_reference>/g)).toHaveLength(1)
   expect(view.progression).toEqual({ Level: '9' })
   expect(view.quests).toEqual([{ tag: 'quest', attributes: { name: 'North & South' }, content: [
@@ -263,5 +263,5 @@ test('keeps canonical rows whole under the cap, with quests retained and embedde
   expect(view.omitted).toBe(true)
   expect(view.skills.length).toBeGreaterThan(0)
   expect(view.skills.length).toBeLessThan(60)
-  for (const skill of view.skills) expect(skill.content[1].content).toEqual(['&'.repeat(220)])
+  for (const skill of view.skills) expect(skill.content[1].content).toEqual(['潮'.repeat(300)])
 })

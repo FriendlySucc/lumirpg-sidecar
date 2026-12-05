@@ -112,8 +112,48 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
     await until(()=>notices.slice(n).some(x=>x.type==='status' && ['ready','error','stale'].includes(x.status)))
     return notices.at(-1)!
   }
-  return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={})=>intercept([{role:'user',content:'Next.'}],{userId:uid,chatId:chat,...context})}
+  return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={},content='Next.')=>intercept([{role:'user',__isChatHistory:true,content}],{userId:uid,chatId:chat,...context})}
 }
+
+test('first build requests an actionable arc and writes it through the compact path', async()=>{
+  const h = await harness([...old,msg('a2','assistant','The ferry guild stopped accepting the old tokens.')],{})
+  h.result.next = {statePatch:{arc:{info:'The ferry guild changes the toll',phase:'ki',next:'If regulars arrive, let the toll clerk turn a regular away.',spine:'Ki: rationing begins. Sho: split loyalties. Ten: discover parallel manifests. Ketsu: the dock votes.'},chekhov:{locked:{append:['Old token | chamber after the clerk identifies the mint']}}},mapPatch:{}}
+  const saved = await h.run()
+  expect(saved.status).toBe('ready')
+  expect(saved.internalState.sections.arc).toContain('parallel manifests')
+  expect(h.requests[0].messages[1].content).toContain('Kishōtenketsu')
+  expect(h.requests[0].messages[1].content).toContain('plan ahead')
+  expect(h.requests).toHaveLength(1)
+})
+
+test('story plans persist, reach RP, and cannot follow a discarded swipe', async()=>{
+  const h = await harness([...old, msg('a2','assistant','The toll clerk fingers a blue ferry seal.')])
+  h.result.next = {statePatch:{
+    arc:{info:'The ferry guild is rationing crossings',phase:'sho',next:'If the late ferry docks, the clerk checks the passenger list.',ten:'PRIVATE TURN: the list was a decoy',ketsu:'PRIVATE END: the guild splits'},
+    chekhov:{chamber:{append:['Blue ferry seal | the clerk touches it | compare it with the manifest if shown']},locked:{append:['LOCKED brass die | only after the clerk talks']},fired:{append:['SPENT ticket clue']}}
+  },mapPatch:{}}
+  const saved = await h.run()
+  expect(saved.status).toBe('ready')
+  expect(saved.internalState.sections.arc).toContain('PRIVATE TURN')
+  const request = h.requests[0]
+  expect(request.messages[0].content).toContain('Kishōtenketsu')
+  expect(request.messages[0].content).toContain('plan ahead')
+  expect(h.requests).toHaveLength(1)
+
+  const reloaded = await harness(h.rows,Object.fromEntries(h.files))
+  const rp = JSON.stringify(await reloaded.rp())
+  expect(rp).toContain('If the late ferry docks')
+  expect(rp).toContain('Blue ferry seal')
+  for (const hidden of ['PRIVATE TURN','PRIVATE END','LOCKED brass die','SPENT ticket clue']) expect(rp).not.toContain(hidden)
+  const regen = JSON.stringify(await reloaded.rp({generationType:'regenerate', excludeMessageId:'a2'}))
+  expect(regen).not.toContain('Blue ferry seal')
+  expect(regen).toContain('By the column')
+  reloaded.rows[reloaded.rows.length - 1] = {...msg('a2','assistant','The clerk shut the booth without a word.'),swipe_id:1}
+  expect((await reloaded.run()).status).toBe('ready')
+  expect(reloaded.requests).toHaveLength(1)
+  expect(reloaded.requests[0].messages[1].content).not.toContain('Blue ferry seal')
+  expect(JSON.stringify(await reloaded.rp())).not.toContain('Blue ferry seal')
+})
 
 test('Analyze names legacy agenda holes, rejects a quiet turn, then accepts paired backfill', async()=>{
   const saved = legacy()
@@ -319,6 +359,7 @@ test('large Rebuild reloads over 75,000 characters from three calls with the ful
   ;(globalThis as Bag).spindle.generate.rawStream = fixture.stream
   const result = await h.run('rebuild')
   expect(fixture.seen.map(call => call.stage)).toEqual(groupedStages)
+  expect(fixture.seen.filter(call=>call.text.includes('Kishōtenketsu')).map(call=>call.stage)).toEqual(['simulation'])
   expect(result.status).toBe('ready')
   const visible = rows.filter(row => !row.hidden && row.role !== 'system')
   for (const {text,output} of fixture.seen) {
@@ -364,10 +405,10 @@ test('Analyze ingests a revealed Ledger and saves each new total instead of appl
   expect(h.requests).toHaveLength(1)
   const prompt = await h.rp()
   expect(prompt.breakdown.map((entry:Bag)=>entry.name)).toContain('LumiAtlas committed Ledger context')
-  expect(prompt.breakdown.map((entry:Bag)=>entry.name)).toContain('LumiAtlas stored state context')
-  const text = JSON.stringify(prompt.messages)
+  expect(prompt.breakdown.map((entry:Bag)=>entry.name)).toContain('LumiAtlas scene brief')
+  const text = prompt.messages.map((m:Bag)=>m.content).join('\n')
   expect(text).toContain('12/50')
-  expect(text).toContain('&lt;ct&gt;29&lt;/ct&gt;')
+  expect(text).toContain('ct: "29"')
   expect(text).not.toContain('+2 EXP already applied')
   const updatedLedger = revealedLedger.replace('12/50','15/50').replace('+2 EXP','+3 EXP')
   rows.push(msg('a3','assistant',`The test ends. ${updatedLedger}`))
@@ -851,7 +892,7 @@ test('large Rebuild does not resume a draft from a different selected reply', as
   expect(restarted.files.get(jsonKey).sourceRevision.swipe_id).toBe(1)
 })
 
-test('Rebuild saves ahead-of-play maps, reload restores them, and both Analyze and RP receive geography', async()=>{
+test('Rebuild restores ahead-of-play maps for Analyze and limits RP to nearby routes', async()=>{
   const rows = [...old]
   const h = await harness(rows,{})
   h.result.next = {statePatch:{world:{fields:{loc:'Night City'}}},mapPatch:{
@@ -861,12 +902,13 @@ test('Rebuild saves ahead-of-play maps, reload restores them, and both Analyze a
   expect((await h.run('rebuild')).status).toBe('ready')
   const restored = await harness(rows,Object.fromEntries(h.files))
   expect((await restored.init()).state.chartedZones[0].currentTileId).toBeNull()
-  expect(JSON.stringify(await restored.rp())).toContain('Badlands')
+  expect(JSON.stringify(await restored.rp())).not.toContain('Badlands')
   rows.push(msg('u2','user','I head home.'),msg('a2','assistant','You step into the apartment lobby.'))
   restored.result.next = {statePatch:{},mapPatch:{local:{id:'apartment_building',currentTileId:'lobby'}}}
   const entered = await restored.run()
   expect(entered.status).toBe('ready')
   expect(entered.state.maps.local.currentTileId).toBe('lobby')
+  expect(JSON.stringify(await restored.rp())).toContain('Landing')
   expect(entered.state.maps.local.tiles.map((t: Bag)=>t.id)).toEqual(['lobby','landing'])
   expect(restored.requests).toHaveLength(1)
   expect(restored.bgReads).toEqual([])
@@ -1014,7 +1056,9 @@ test('Rebuild, Analyze and swipe replay share structured inventory without writi
   expect(used.status).toBe('ready')
   expect(used.state.lastTurnChanges).toContain('Bitter tonic: ×3 → ×2')
   expect(used.state.lastTurnChanges).toContain('Crowns: 40 → 33')
-  expect(JSON.stringify(await h.rp())).toContain('Bitter tonic')
+  const itemBrief = (await h.rp({},'I check my Bitter tonic.')).messages.at(-1).content
+  expect(itemBrief).toContain('Bitter tonic')
+  expect(itemBrief).toContain('"quantity":"2"')
   const restored = await harness(rows,Object.fromEntries(h.files))
   rows[3] = {...rows[3],swipe_id:1,content:'The tonic stays unopened.'}
   restored.result.next = quiet
@@ -1353,9 +1397,9 @@ test('regeneration reads the pre-reply state and analyzes only the final selecte
   rows[3] = {...rows[3],content:'',swipe_id:1}
   h.event('MESSAGE_SWIPED',{message:rows[3],action:'added'})
   h.event('GENERATION_STARTED',gen)
-  const rp = JSON.stringify(await h.rp({generationType:'regenerate',excludeMessageId:'a2'}))
-  expect(rp).toContain('Brass compass')
-  expect(rp).not.toContain('Ruby')
+  const rp = JSON.stringify(await h.rp({generationType:'regenerate',excludeMessageId:'a2'},'I check the Brass compass and Ruby.'))
+  expect(rp).toContain('Legacy inventory')
+  expect((JSON.parse(rp).messages.at(-1).content as string)).not.toContain('Ruby')
   rows[3].content = 'You find nothing.'
   h.result.next = quiet
   h.event('MESSAGE_SWIPED',{message:rows[3],action:'updated'})
@@ -1432,7 +1476,7 @@ test('an empty diff acknowledges the reply once, also after upgrading and restar
   await resumed.run()
   expect(resumed.requests).toHaveLength(0)
   expect(resumed.writes).toHaveLength(0)
-  expect(JSON.stringify(await resumed.rp())).toContain('Brass compass')
+  expect(JSON.stringify(await resumed.rp())).toContain('By the column')
 })
 
 test('Rebuild includes older visible transcript and background; the next Analyze does not', async()=>{
@@ -1597,7 +1641,8 @@ test('old saved offscreen interviews are excluded from the UI and next turn', as
   expect(current.internalState.sections.thoughts).not.toContain('Private old answer')
   expect(current.internalState.sections.thoughts).not.toContain('Player secret')
   const rp = JSON.stringify(await h.rp())
-  expect(rp).toContain('Stay')
+  expect(rp).toContain('Ada')
+  expect(rp).not.toContain('Stay')
   expect(rp).not.toContain('Private old answer')
   expect(h.files.get(legacyKey).internalState.sections.thoughts).toContain('Private old answer')
   h.rows.push(msg('u2','user','Wait.'),msg('a2','assistant','A bell rings.'))

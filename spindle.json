@@ -1,11 +1,11 @@
 {
-  "version": "0.10.10",
+  "version": "0.10.11",
   "name": "LumiAtlas",
   "identifier": "lumi_rpg_sidecar",
   "author": "Mousey",
   "github": "https://github.com/FriendlySucc/lumirpg-sidecar",
   "homepage": "https://github.com/FriendlySucc/lumirpg-sidecar",
-  "description": "Background simulation sidecar: maintains internal states (world, offscreen NPCs, relationships, memories) and a 3-layer Atlas in one separate model call after each reply. The RP model reads committed state instead of regenerating it, keeping responses focused on prose.",
+  "description": "Background storyteller simulation: plans NPC arcs and setups, tracks continuity and maps, and hands RP a compact read-only scene brief. Uses one separate model call per completed turn.",
   "permissions": ["generation", "chats", "chat_mutation", "interceptor", "characters", "personas", "world_books"],
   "entry_backend": "dist/backend.js",
   "entry_frontend": "dist/frontend.js",
