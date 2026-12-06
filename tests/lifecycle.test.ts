@@ -349,7 +349,11 @@ describe('LumiAtlas frontend host lifecycle', () => {
     expect(settings.getAttribute('aria-expanded')).toBe('true')
     expect(menu.hidden).toBe(false)
     expect(menu.textContent).toContain('Analyze')
-    expect(menu.textContent).toContain('Rebuild')
+    expect(menu.textContent).toContain('Light Rebuild')
+    const fullRebuild = [...menu.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent === 'Full Rebuild')
+    const lightRebuild = [...menu.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent === 'Light Rebuild')
+    expect(fullRebuild?.closest('details')?.open).toBe(false)
+    expect(lightRebuild?.closest('details')).toBeNull()
     expect(menu.textContent).toContain('Background Model · Updates')
     expect(menu.textContent).toContain('Background Model · Rebuild & first build')
     expect(menu.textContent).toContain('Same as Updates')
@@ -451,6 +455,32 @@ describe('LumiAtlas frontend host lifecycle', () => {
     teardown()
     expect(doc.querySelector('.la-inline')).toBeNull()
     expect(host.listenerCount()).toBe(0)
+  })
+
+  test('maintenance offers light repair first and requires opening recovery controls for Full Rebuild', () => {
+    const host = createMockHost(win.document as unknown as Document)
+    const teardown = setup(host.ctx as unknown as Parameters<typeof setup>[0])
+    host.emitBackend({type:'init',requestId:'uuid-v4-1',activeChatId:'chat_abc',
+      config:{enabled:true,autoUpdate:true,connectionId:'sidecar',reasoningMode:'off'},
+      connections:[],state:{...makeSampleState(),stale:true,staleReason:'Try Light Rebuild.'},busy:false,statusMessage:'Needs repair',error:null})
+    const button = (label: string) => [...host.tabRoot.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === label)!
+    button('Settings').click()
+    const light = button('Light Rebuild'), full = button('Full Rebuild')
+    const recovery = full.closest('details')!
+    expect(recovery.open).toBe(false)
+    full.click()
+    expect(host.sent).toHaveLength(1)
+    light.click()
+    expect(host.sent.at(-1)).toEqual({type:'analyze',mode:'light',chatId:'chat_abc'})
+    expect(light.disabled).toBe(true)
+    expect(full.disabled).toBe(true)
+    host.emitBackend({type:'status',chatId:'chat_abc',status:'error',message:'Previous Atlas kept.'})
+    expect(light.disabled).toBe(false)
+    recovery.open = true
+    full.click()
+    expect(host.sent.at(-1)).toEqual({type:'analyze',mode:'rebuild',chatId:'chat_abc'})
+    expect(recovery.open).toBe(false)
+    teardown()
   })
 
   test('Atlas edit form submits only to Atlas and keeps an unsuccessful draft', () => {

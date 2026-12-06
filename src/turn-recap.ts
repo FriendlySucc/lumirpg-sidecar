@@ -47,7 +47,9 @@ export function summarizeTurn(before: InternalState, after: InternalState, oldAt
     const xml = state.sections[section]
     if (!xml) return ''
     const nodes = sectionRoot(xml, section).children.filter(n => n.name === name && !n.children.length)
-    return nodes.length === 1 ? cleanText(nodeText(xml, nodes[0]), 130) : ''
+    if (nodes.length !== 1) return ''
+    // Legacy annotations are valid. A recap must not veto an otherwise valid patch.
+    try { return cleanText(nodeText(xml, nodes[0]), 130) } catch { return '' }
   }
   for (const [section, key, label] of [
     ['world', 'loc', 'Location'], ['world', 'user_pos', 'Position'],

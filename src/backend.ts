@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
 import {
-  cleanText,
+  cleanText, extractJsonObject,
   emptyAtlasState,
 } from './geometry.js'
-import { branchLedger, migrateLastInternalState, applyStateDelta, isEmptySection, sectionRoot, nodeText, type InternalState } from './internal-state.js'
-import { validateOffscreenAgendas, applyAnalyzeFields, applyAnalyzeState, onscreenThoughts, validateInventorySection } from './analyze-state.js'
+import { branchLedger, migrateLastInternalState, applyStateDelta, isEmptySection, sectionRoot, type InternalState } from './internal-state.js'
+import { projectAnalyzeState, validateOffscreenAgendas, applyAnalyzeFields, applyAnalyzeState, onscreenThoughts, validateInventorySection } from './analyze-state.js'
 import { summarizeTurn } from './turn-recap.js'
 import { applyMapDelta } from './map-delta.js'
 import { sameMapZone } from './map-identity.js'
@@ -13,6 +13,7 @@ import { buildRebuildPrompt, extractUnifiedDelta, REBUILD_SYSTEM_PROMPT } from '
 import { needsStagedRebuild, REBUILD_PROTOCOL, runRebuildPipeline, SMALL_REBUILD_TOKENS, type Reconstruction } from './rebuild-pipeline.js'
 import { buildLedgerStage } from './rebuild-ledger.js'
 import { applyAnalyzeMap } from './analyze-map.js'
+import { CATCHUP_NOTICE, HISTORY_NOTICE, lightEvidence, LIGHT_SYSTEM_PROMPT, prepareLightRebuild, readStoryWindow, reconcileLightLedger, rememberStory, matchesCommittedStory, validateLightMaps } from './light-rebuild.js'
 import { ANALYZE_SYSTEM_PROMPT, EDIT_SYSTEM_PROMPT, prepareAtlasEdit, prepareAnalyze, finishAnalyze, turnStart, sameStoryInput, type StoryRevision } from './analyze-turn.js'
 import { encodeStoredState, decodeStoredState, type StoredStateV2 } from './state-storage.js'
 import { prepareSimulationInterceptorResult } from './context-bridge.js'
@@ -56,6 +57,7 @@ interface ChatRuntime {
   epoch: number
   queue: Promise<void>
   record?: ChatRecord
+  diskRevision?: {v2: string; legacy?: string}
   commitChecked?: boolean
   commitInFlight?: boolean
   commitRecovery?: Promise<void>
@@ -274,6 +276,9 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
           : onscreenThoughts(raw.schema === 2 ? decodeStoredState(raw.internalState) : applyStateDelta(raw.internalState, {}), playerPinName(s)),
         sourceRevision: raw.sourceRevision,
         processedGenerationId: raw.processedGenerationId,
+        storyWindow: readStoryWindow(raw.storyWindow, raw.sourceRevision),
+        lightBlocked: raw.lightBlocked === true || undefined,
+        lightReconciled: raw.lightReconciled === true || undefined,
       }
       const previous = raw.previousTurn
       if (raw.schema === 2 && previous && previous.targetId === s.analyzedMessageId &&
@@ -284,6 +289,11 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
         try { record.previousTurn = {...previous, internalState: onscreenThoughts(decodeStoredState(previous.internalState), playerPinName(previous.state))} }
         catch { spindle.log.warn('LumiAtlas: invalid swipe checkpoint; the current save is unaffected.') }
       }
+      const veto = await spindle.userStorage.getJson<{v2:string;legacy:string} | null>(`lumi-atlas-v2/repair-veto/${rt.chatId}.json`,{userId:rt.userId,fallback:null})
+      if (veto?.v2 === diskHash(v2) && (v2 !== null || veto.legacy === diskHash(raw))) {
+        record.state = {...record.state,stale:true,staleReason:HISTORY_NOTICE}
+      }
+      rt.diskRevision = {v2:diskHash(v2), ...(v2 === null ? {legacy:diskHash(raw)} : {})}
       rt.record = record
       return record
     }
@@ -293,6 +303,7 @@ async function loadChatRecord(rt: ChatRuntime): Promise<ChatRecord> {
     throw new Error('Could not read the saved Atlas; no changes were made.')
   }
   const fresh = defaultChatRecord(rt.chatId)
+  rt.diskRevision = {v2:diskHash(null),legacy:diskHash(null)}
   rt.record = fresh
   return fresh
 }
@@ -320,7 +331,9 @@ function encodeChatRecord(record: ChatRecord): DiskChat {
 }
 
 async function saveChatRecord(rt: ChatRuntime, record: ChatRecord): Promise<void> {
-  await spindle.userStorage.setJson(chatRecordPath(rt.chatId),encodeChatRecord(record),{userId:rt.userId,indent:0})
+  const encoded = encodeChatRecord(record)
+  await spindle.userStorage.setJson(chatRecordPath(rt.chatId),encoded,{userId:rt.userId,indent:0})
+  rt.diskRevision = {v2:diskHash(encoded)}
   rt.record = record
 }
 
@@ -368,12 +381,24 @@ async function commitReconstruction(rt: ChatRuntime, next: ChatRecord, before: D
       }
     }
     if (!confirmed) return false
+    rt.diskRevision = {v2:entry.candidateHash}
     rt.record = next
     rt.commitChecked = true
     return true
   } finally {
     rt.commitInFlight = false
   }
+}
+
+
+async function persistLightFailure(rt: ChatRuntime, before: {v2: DiskChat | null; legacy: DiskChat | null} | null, reason: string): Promise<void> {
+  if (!before || (!before.v2 && !before.legacy)) return
+  // A separate veto is bound to the exact seed bytes. Never rewrite a possibly
+  // externally replaced checkpoint just to mark it stale.
+  await writeRebuildJson(rt,`lumi-atlas-v2/repair-veto/${rt.chatId}.json`,
+    {v2:diskHash(before.v2),legacy:diskHash(before.legacy)})
+  rt.record = undefined
+  spindle.log.warn(`LumiAtlas: ${reason}`)
 }
 
 type HostProfile = Awaited<ReturnType<typeof spindle.connections.list>>[number]
@@ -572,9 +597,8 @@ function updateLedgerFromReplies(state: InternalState, sources: readonly StoryRe
 function recordedTurn(state?: InternalState): string | undefined {
   const xml = state?.sections.world
   if (!xml) return undefined
-  const fields = sectionRoot(xml,'world').children.filter(child => child.name === 'ct')
-  if (fields.length !== 1 || fields[0].children.length) return undefined
-  return nodeText(xml, fields[0]).trim() || undefined
+  const ct = projectAnalyzeState({sections:{world:xml}}).world.ct
+  return typeof ct === 'string' ? ct.trim() || undefined : undefined
 }
 
 /** Count the selected branch, using an explicit legacy counter as an offset. */
@@ -923,7 +947,7 @@ function rebuildOutputLimited(error: unknown): boolean {
 
 async function runAnalysis(
   rt: ChatRuntime,
-  mode: 'update' | 'rebuild',
+  mode: 'update' | 'light' | 'rebuild',
   trigger: 'auto' | 'manual',
   origin?: Origin,
   expected?: { messageId: string; generationId?: string; swipeId?: number; source?: StoryRevision; replacement?: boolean },
@@ -936,6 +960,9 @@ async function runAnalysis(
   let timedOut = false
   let startedAt = Date.now()
   let heavy = mode === 'rebuild'
+  let light = mode === 'light'
+  let lightCommitted = false
+  let loadedDiskSnapshot: {v2: DiskChat | null; legacy: DiskChat | null} | null = null
 
   try {
     if (!spindle.permissions.has('chats')) {
@@ -959,6 +986,15 @@ async function runAnalysis(
       return defaultChatRecord(rt.chatId)
     })
     fallbackState = record.state
+    const loadedDiskRevision = rt.diskRevision
+    loadedDiskSnapshot = mode === 'light' ? {v2:await readDiskChat(chatRecordPath(rt.chatId),rt.userId),
+      legacy:await readDiskChat(`${STORAGE_ROOT}/chats/${rt.chatId}.json`,rt.userId)} : null
+    if (loadedDiskSnapshot && (!loadedDiskRevision || diskHash(loadedDiskSnapshot.v2) !== loadedDiskRevision.v2 ||
+        (loadedDiskRevision.legacy !== undefined && diskHash(loadedDiskSnapshot.legacy) !== loadedDiskRevision.legacy))) {
+      loadedDiskSnapshot = null
+      rt.record = undefined
+      throw new Error('Saved Atlas changed after loading. Refresh before Light Rebuild.')
+    }
     const effectiveConfig: EffectiveConfig = {
       ...record.config,
       ...userConfig,
@@ -968,6 +1004,9 @@ async function runAnalysis(
     if (trigger === 'auto' && (!record.config.enabled || !record.config.autoUpdate)) return
 
     // Empty sections alone do not make a saved chat uninitialized.
+    if (light && (!record.internalState || !record.state.analyzedMessageId)) {
+      throw new Error('No saved Atlas to repair. Use Analyze for the first build.')
+    }
     heavy = heavy || !record.internalState || !record.state.analyzedMessageId
     const chatMeta = await spindle.chats.get(rt.chatId, rt.userId)
     if (!chatMeta) throw new Error('Chat is unavailable for this user.')
@@ -975,22 +1014,32 @@ async function runAnalysis(
       if (trigger === 'manual') emitStatus(rt.userId, rt.chatId, 'idle', 'Wait for the current RP reply to finish before analyzing.', record.state, effectiveConfig, origin)
       return
     }
-    if (record.state.stale && mode !== 'rebuild') {
-      emitStatus(rt.userId, rt.chatId, 'stale', record.state.staleReason || 'Chat history diverged. Use Rebuild.', record.state, effectiveConfig, origin, record.archives, record.internalState)
+    if (record.state.stale && mode === 'update') {
+      emitStatus(rt.userId, rt.chatId, 'stale', record.state.staleReason || 'Chat history diverged. Try Light Rebuild.', record.state, effectiveConfig, origin, record.archives, record.internalState)
       return
     }
     const editing = editInstruction !== undefined
     if (editing && heavy) throw new Error('Analyze or Rebuild this chat before requesting an Atlas edit.')
     // Only legacy checkpoints missing a counter need a full branch read for
     // their next Analyze. The model still receives just the new exchange.
-    const repairCounter = !editing && !heavy && recordedTurn(record.internalState) === undefined
-    let fullRead = heavy || repairCounter
+    const repairCounter = !editing && !heavy && !light && recordedTurn(record.internalState) === undefined
+    let fullRead = heavy || light || repairCounter
     let history = await readRecentMessages(rt.chatId, fullRead, expected?.messageId)
     if (!heavy && history.tailMayBePartial && turnStart(history.sources) === 0) {
       fullRead = true // e.g. many hidden messages or several consecutive user actions
       history = await readRecentMessages(rt.chatId, true, expected?.messageId)
     }
-    const {latestSource, sources} = history
+    let {latestSource, sources} = history
+    if (light && latestSource?.role === 'user') {
+      let end = sources.length
+      while (end && sources[end - 1].role !== 'assistant') end--
+      const tip = sources[end - 1]
+      if (tip) {
+        history = await readRecentMessages(rt.chatId, true, tip.id)
+        latestSource = history.latestSource
+        sources = history.sources
+      } else latestSource = undefined
+    }
     if (!latestSource || latestSource.role !== 'assistant' || !prepareMessageText(latestSource.content)) {
       emitStatus(rt.userId, rt.chatId, 'error', 'No current assistant reply to simulate yet.', record.state, effectiveConfig, origin, record.archives, record.internalState)
       return
@@ -1005,7 +1054,31 @@ async function runAnalysis(
       if (!lastAssistant || !sameSourceRevision(latestSource, lastAssistant)) return
     }
     let replacement = !editing && !heavy ? replacementBase(record, sources) : undefined
-    const needsSwipeRecovery = Boolean(!editing && !heavy && !record.previousTurn && record.sourceRevision &&
+    if (replacement && record.storyWindow && !light) {
+      const verified = fullRead ? sources : (await readRecentMessages(rt.chatId,true,latestSource.id)).sources
+      if (!matchesCommittedStory(record, verified, true)) {
+        await markStale(rt,HISTORY_NOTICE,origin)
+        return
+      }
+      sources = verified
+      fullRead = true
+    }
+    if (!editing && !heavy && !light && record.lightReconciled && !replacement && record.sourceRevision?.id === latestSource.id &&
+        !sameSourceRevision(record.sourceRevision, latestSource)) {
+      light = true
+      fullRead = true
+      history = await readRecentMessages(rt.chatId, true, latestSource.id)
+      if (!history.latestSource || !sameSourceRevision(latestSource, history.latestSource)) return
+      sources = history.sources
+    }
+    let repair = light ? lightEvidence(record, sources) : undefined
+    if (light && replacement && repair?.onlyTipChanged) {
+      light = false
+      repair = undefined
+    }
+    if (light) replacement = undefined
+    if (repair?.before.length) fallbackState = {...record.state,stale:true,staleReason:HISTORY_NOTICE}
+    const needsSwipeRecovery = Boolean(!editing && !heavy && !light && !record.previousTurn && record.sourceRevision &&
       latestSource.id === record.state.analyzedMessageId && !sameSourceRevision(record.sourceRevision, latestSource) &&
       (trigger === 'manual' || record.sourceRevision.swipe_id !== latestSource.swipe_id || expected?.replacement || expected?.source))
     if (needsSwipeRecovery && !fullRead) {
@@ -1019,7 +1092,7 @@ async function runAnalysis(
     if (editing && (!record.sourceRevision || !sameSourceRevision(record.sourceRevision, latestSource))) {
       throw new Error('Analyze the latest reply or Rebuild before requesting an Atlas edit.')
     }
-    if (!editing && !heavy && record.sourceRevision && sameSourceRevision(record.sourceRevision, latestSource)) {
+    if (!editing && !heavy && !light && record.sourceRevision && sameSourceRevision(record.sourceRevision, latestSource)) {
       let note = 'This reply has already been analyzed; no model call needed.'
       let internalState = record.internalState
       if (trigger === 'manual' && internalState) {
@@ -1066,15 +1139,18 @@ async function runAnalysis(
       return
     }
     if ((!expected && rt.generation) || myEpoch !== rt.epoch) return
-    const start = heavy ? 0 : turnStart(sources)
-    if (!editing && !heavy && !replacement && !needsSwipeRecovery) {
+    const start = heavy || light ? 0 : turnStart(sources)
+    if (!editing && !heavy && !light && !replacement && !needsSwipeRecovery) {
       const prior = sources[start - 1]
       if (!prior || prior.id !== record.state.analyzedMessageId || (record.sourceRevision && !sameSourceRevision(record.sourceRevision, prior))) {
-        await markStale(rt, 'There are unprocessed or changed replies between this turn and the saved Atlas. Use Rebuild to include them; your last Atlas is kept.', origin)
+        const tip = record.sourceRevision
+        const anchored = tip && (sources.find(row => row.id === tip.id) ??
+          (history.tailMayBePartial ? (await readRecentMessages(rt.chatId, true, tip.id)).latestSource : undefined))
+        await markStale(rt, tip && anchored && sameSourceRevision(tip, anchored) ? CATCHUP_NOTICE : HISTORY_NOTICE, origin)
         return
       }
     }
-    const messages = promptMessages((recoverySource ?? sources).slice(recoverySource ? turnStart(recoverySource) : start))
+    const messages = light ? [] : promptMessages((recoverySource ?? sources).slice(recoverySource ? turnStart(recoverySource) : start))
     let baseMap = mode === 'rebuild' ? emptyAtlasState(rt.chatId) : replacement?.state ?? record.state
     let seedState = mode === 'rebuild' ? undefined : replacement?.internalState ?? record.internalState
     if (!seedState) {
@@ -1094,15 +1170,18 @@ async function runAnalysis(
       () => myEpoch !== rt.epoch || (!expected && Boolean(rt.generation))) : null
     if (myEpoch !== rt.epoch || (!expected && rt.generation)) return
     const name = background?.personaName || latestPlayerName(sources) || playerPinName(baseMap)
-    seedState = onscreenThoughts(seedState, name)
-    if (!editing && !heavy && !recoverySource) {
+    if (!light) seedState = onscreenThoughts(seedState, name)
+    if (!editing && !heavy && !light && !recoverySource) {
       seedState = updateLedgerFromReplies(seedState, sources.slice(0,start))
       if (replacement && seedState.ledger !== replacement.internalState.ledger) replacement = {...replacement,internalState:seedState}
     }
     if (repairCounter && !recoverySource && recordedTurn(seedState) === undefined) {
       seedState = applyAnalyzeState(seedState,{world:{ct:branchTurn(sources.slice(0,start),record)}})
     }
-    let update = editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy || recoverySource ? null : prepareAnalyze(messages, baseMap, seedState)
+    let update = repair ? prepareLightRebuild(baseMap, seedState, promptMessages(repair.before),
+      promptMessages(repair.unchanged ? sources.slice(turnStart(sources)) : repair.current),
+      repair.anchor && !repair.unchanged ? promptMessages([repair.anchor]) : [], repair.unchanged)
+      : editing ? prepareAtlasEdit(editInstruction, baseMap, seedState) : heavy || recoverySource ? null : prepareAnalyze(messages, baseMap, seedState)
     let userPrompt = update?.prompt ?? ''
     const loreStatus = `${background?.attachedCount ? ` + ${background.attachedCount} attached lorebook entries` : ''}${background?.boundCount ? ` + ${background.boundCount} character-bound lorebook entries` : ''}${background?.attachedIncomplete ? ' (some attached lore missing)' : ''}${background?.boundIncomplete ? ' (some character-bound lore missing)' : ''}`
 
@@ -1133,7 +1212,7 @@ async function runAnalysis(
       rt.userId,
       rt.chatId,
       'updating',
-      editing ? `Applying your Atlas instruction with ${chosen.name}…` : heavy ? `Building the Atlas from ${messages.length} story messages${loreStatus} with ${chosen.name}…` : `Checking the newest turn with ${chosen.name}…`,
+      editing ? `Applying your Atlas instruction with ${chosen.name}…` : light ? `Light Rebuild · comparing the saved Atlas and changed context with ${chosen.name}…` : heavy ? `Building the Atlas from ${messages.length} story messages${loreStatus} with ${chosen.name}…` : `Checking the newest turn with ${chosen.name}…`,
       fallbackState,
       effectiveConfig,
       origin,
@@ -1334,22 +1413,41 @@ async function runAnalysis(
     let outputChars: number
     let noStoryChanges = false
     if (update) {
-      const content = await generate(chosen, editing ? EDIT_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT,
-        userPrompt, editing ? 8192 : 16384)
+      const content = await generate(chosen, light ? LIGHT_SYSTEM_PROMPT : editing ? EDIT_SYSTEM_PROMPT : ANALYZE_SYSTEM_PROMPT,
+        userPrompt, light || editing ? 8192 : 16384)
       if (activeController.signal.aborted || myEpoch !== rt.epoch) return
-      const next = finishAnalyze(content, baseMap, seedState, update.nextCt, name)
-      validateOffscreenAgendas(next.state, seedState, editing)
+      if (light) {
+        const proposal = extractJsonObject(content)
+        if (proposal.needsFullRebuild === true && Object.keys(proposal).length === 1) {
+          throw new Error('The changed facts cannot be safely patched. Previous Atlas kept; use Full Rebuild if you want to reconstruct this branch.')
+        }
+      }
+      const next = finishAnalyze(content, baseMap, seedState, update.nextCt, name, light)
+      validateOffscreenAgendas(next.state, seedState, editing || light)
+      if (repair) validateLightMaps(baseMap, next.map)
       // All endings of an already committed reply share its turn, including
       // legacy zero or annotated counters that have no numeric predecessor.
       const sameTurn = replacement && record.sourceRevision?.id === latestSource.id ? recordedTurn(record.internalState) : undefined
       nextInternalState = sameTurn !== undefined && recordedTurn(next.state) !== sameTurn
         ? applyAnalyzeState(next.state,{world:{ct:sameTurn}}) : next.state
-      if (!editing) {
+      if (repair) {
+        const oldCt = recordedTurn(record.internalState)
+        const count = (rows: readonly StoryRevision[]) => rows.filter(row => row.role === 'assistant' && prepareMessageText(row.content)).length
+        const delta = count(repair.current) - count(repair.before)
+        if (delta || oldCt === undefined) {
+          const ct = oldCt && /^\d+$/.test(oldCt) && Number.isSafeInteger(Number(oldCt) + delta) && Number(oldCt) + delta >= 0
+            ? String(Number(oldCt) + delta) : branchTurn(sources)
+          if (ct !== oldCt) nextInternalState = applyAnalyzeFields(nextInternalState,{world:{ct}})
+        }
+        nextInternalState = reconcileLightLedger(nextInternalState, repair, sources)
+      } else if (!editing) {
         const completed = recoverySource ?? sources
         nextInternalState = updateLedgerFromReplies(nextInternalState, completed.slice(turnStart(completed)))
       }
       patchedAtlas = next.map
-      noStoryChanges = next.noStoryChanges && nextInternalState.ledger === record.internalState?.ledger
+      noStoryChanges = repair
+        ? JSON.stringify(nextInternalState) === JSON.stringify(seedState) && JSON.stringify(patchedAtlas) === JSON.stringify(baseMap)
+        : next.noStoryChanges && nextInternalState.ledger === record.internalState?.ledger
       outputChars = content.length
     } else {
       const profile = await currentRebuildConnection(chosen.id)
@@ -1381,7 +1479,12 @@ async function runAnalysis(
       sourceRevision: editing ? record.sourceRevision : latestSource,
       processedGenerationId: editing ? record.processedGenerationId : expected?.generationId,
       archives: archiveLayerIfChanged(replacement ? {...record, state:replacement.state, archives:replacement.archives} : record, nextState, mode === 'rebuild'),
-      previousTurn: editing ? record.previousTurn : replacement ?? (!heavy ? {
+      storyWindow: editing ? record.storyWindow : repair
+        ? rememberStory(sources.slice(repair.verifiedFrom), repair.verifiedFrom === 0 && record.storyWindow?.prefixDigest !== undefined)
+        : rememberStory(recoverySource ?? sources, heavy && fullRead, record.storyWindow),
+      lightBlocked: editing ? record.lightBlocked : undefined,
+      lightReconciled: editing ? record.lightReconciled : light || undefined,
+      previousTurn: editing || (repair?.unchanged && noStoryChanges && !record.state.stale) ? record.previousTurn : replacement ?? (!heavy && !light ? {
         targetId: latestSource.id, inputHash: turnInputHash(sources), state: record.state,
         archives: record.archives, internalState: seedState,
       } : undefined),
@@ -1390,11 +1493,11 @@ async function runAnalysis(
     if (controller.signal.aborted || myEpoch !== rt.epoch) return
     let latest = await readRecentMessages(rt.chatId, fullRead, editing ? undefined : latestSource.id)
     if (!heavy && latest.tailMayBePartial && turnStart(latest.sources) === 0) latest = await readRecentMessages(rt.chatId, true, editing ? undefined : latestSource.id)
-    const verifyStart = heavy ? 0 : Math.max(0, turnStart(latest.sources) - 1)
+    const verifyStart = heavy || light ? 0 : Math.max(0, turnStart(latest.sources) - 1)
     if (recoverySource ? !sameStoryInput(recoverySource, latest.sources) :
         !sameStoryInput(sources.slice(Math.max(0, start - 1)), latest.sources.slice(verifyStart))) {
-      if (editing) throw new Error('The chat changed during the Atlas edit. No edit was saved; check the latest turn and try again.')
-      const reason = 'The transcript changed during simulation. Previous Atlas kept; use Rebuild to reconcile.'
+      if (editing || light) throw new Error(`The chat changed during the ${light ? 'Light Rebuild' : 'Atlas edit'}. No changes saved; try again.`)
+      const reason = 'The transcript changed during simulation. Previous Atlas kept; try Light Rebuild to reconcile.'
       const selected = latest.latestSource
       if (selected?.id === latestSource.id &&
           (replacement || (rt.swipeSelection && sameSourceRevision(rt.swipeSelection, selected))) &&
@@ -1435,6 +1538,11 @@ async function runAnalysis(
       if (controller.signal.aborted || myEpoch !== rt.epoch) return
     }
     const current = await readDiskChat(chatRecordPath(rt.chatId),rt.userId)
+    if (repair && (!loadedDiskSnapshot || diskHash(current) !== diskHash(loadedDiskSnapshot.v2) ||
+        diskHash(await readDiskChat(`${STORAGE_ROOT}/chats/${rt.chatId}.json`,rt.userId)) !== diskHash(loadedDiskSnapshot.legacy))) {
+      rt.record = undefined
+      throw new Error('Saved Atlas changed during Light Rebuild. Refresh before retrying.')
+    }
     if (recovery && JSON.stringify(current) !== JSON.stringify(recovery.current)) {
       throw new Error('Saved Atlas changed during recovery. Previous Atlas kept.')
     }
@@ -1474,15 +1582,17 @@ async function runAnalysis(
         // completed reply. Restore the sampled window with an anchored read.
         if (!editing && !fullRead && selection.sources.length < checked.length) selection = await readRecentMessages(rt.chatId,true,through)
         const selected = fullRead || editing ? selection.sources : selection.sources.slice(-checked.length)
-        return !activeController.signal.aborted && myEpoch === rt.epoch && (!editing || !rt.generation) && sameStoryInput(checked,selected)
+        return !activeController.signal.aborted && myEpoch === rt.epoch && (!(editing || light) || !rt.generation) && sameStoryInput(checked,selected)
       }
       // Source freshness, not whether a field changed, governs publication.
       if (!await commitReconstruction(rt,nextRecord,current,matchSource,usedDraft)) {
+        if (light) await persistLightFailure(rt,loadedDiskSnapshot,'Light Rebuild evidence changed during publication.')
         emitStatus(rt.userId, rt.chatId, 'idle', editing
           ? 'The chat changed during the Atlas edit. No edit was saved.'
-          : `The selected reply changed while saving. Previous Atlas kept; use ${heavy ? 'Rebuild' : 'Analyze'} to retry.`, fallbackState, effectiveConfig, origin)
+          : `The selected reply changed while saving. Previous Atlas kept; use ${heavy ? 'Full Rebuild' : light ? 'Light Rebuild' : 'Analyze'} to retry.`, fallbackState, effectiveConfig, origin)
         return
       }
+      lightCommitted = light
       rt.swipeRecovery = undefined
     } catch {
       rt.record = undefined
@@ -1491,7 +1601,7 @@ async function runAnalysis(
     if (controller.signal.aborted || myEpoch !== rt.epoch) {
       // The queued history event checks the just-written source. A replacement
       // generation can still reuse that source's pre-turn checkpoint.
-      if (!nextRecord.previousTurn) await markStale(rt, 'Chat changed while simulation was being saved. Verify or rebuild.', origin)
+      if (!nextRecord.previousTurn) await markStale(rt, HISTORY_NOTICE, origin)
       return
     }
 
@@ -1500,7 +1610,7 @@ async function runAnalysis(
       rt.userId,
       rt.chatId,
       'ready',
-      `${editing ? 'Atlas edit saved' : heavy ? `Atlas built from ${messages.length} story messages${loreStatus} (${counts})` : noStoryChanges ? 'Turn checked — no story changes' : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${outputChars} JSON chars.`,
+      `${editing ? 'Atlas edit saved' : light ? noStoryChanges ? 'Light Rebuild complete — no story patch needed' : 'Light Rebuild saved targeted changes' : heavy ? `Atlas built from ${messages.length} story messages${loreStatus} (${counts})` : noStoryChanges ? 'Turn checked — no story changes' : 'Turn changes saved'} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s · ${outputChars} JSON chars.`,
       nextState,
       effectiveConfig,
       origin,
@@ -1508,6 +1618,7 @@ async function runAnalysis(
       nextRecord.internalState,
     )
   } catch (err) {
+    if (light && !lightCommitted) await persistLightFailure(rt,loadedDiskSnapshot,err instanceof Error ? err.message : String(err)).catch(() => {})
     if (controller && myEpoch !== rt.epoch) return
     const isAbort = Boolean(controller?.signal.aborted) || (err instanceof Error && err.name === 'AbortError')
     const reason = err instanceof Error ? err.message : String(err)
@@ -1533,12 +1644,13 @@ async function runAnalysis(
   }
 }
 
-async function markStale(rt: ChatRuntime, reason: string, origin?: Origin): Promise<void> {
+async function markStale(rt: ChatRuntime, reason: string, origin?: Origin, blockLight = false): Promise<void> {
   const record = await loadChatRecord(rt)
   if (!record.state.analyzedMessageId) return
-  if (record.state.stale && record.state.staleReason === reason) return
+  if (record.state.stale && record.state.staleReason === reason && (!blockLight || record.lightBlocked)) return
   const next: ChatRecord = {
     ...record,
+    lightBlocked: record.lightBlocked || blockLight || undefined,
     state: {
       ...record.state,
       stale: true,
@@ -1578,7 +1690,7 @@ function registerGenerationEvents(): void {
         cancelRuntime(rt, 'Waiting for the replacement reply…', eventOrigin(payload))
       } else if (row.generationType === 'continue') {
         cancelRuntime(rt)
-        void enqueue(rt, () => markStale(rt, 'A previous reply was regenerated or changed. Simulation must be reconciled.', eventOrigin(payload)))
+        void enqueue(rt, () => markStale(rt, HISTORY_NOTICE, eventOrigin(payload)))
       }
     }),
   )
@@ -1596,7 +1708,9 @@ function registerGenerationEvents(): void {
       const epochAtCompletion = rt.epoch
       void enqueue(rt, async () => {
         if (rt.epoch !== epochAtCompletion) return
-        await runAnalysis(rt, 'update', 'auto', active.sessionId ? { sessionId: active.sessionId } : undefined,
+        const record = await loadChatRecord(rt)
+        const mode = record.state.stale && record.storyWindow ? 'light' : 'update'
+        await runAnalysis(rt, mode, 'auto', active.sessionId ? { sessionId: active.sessionId } : undefined,
           { messageId: decision.messageId!, generationId: active.id,
             replacement: isReplacementGeneration(active.start.generationType),
             swipeId: isReplacementGeneration(active.start.generationType) && typeof active.start.targetSwipeId === 'number'
@@ -1704,15 +1818,29 @@ async function reconcileHistoryEvent(
   const { sources, totalRead } = history
   const analyzedIdx = sources.findIndex((s) => s.id === analyzedId)
   const msgId = eventMessageId(payload)
+  if (record.lightReconciled && record.storyWindow) {
+    const through = await readRecentMessages(rt.chatId,true,analyzedId)
+    if (matchesCommittedStory(record,through.sources)) return
+  }
 
   if (eventName === 'MESSAGE_DELETED') {
-    const analyzedIntact =
-      analyzedIdx >= 0 &&
-      (!record.sourceRevision || sameSourceRevision(record.sourceRevision, sources[analyzedIdx])) &&
-      totalRead >= record.state.analyzedMessageCount
+    let analyzedIntact: boolean
+    if (record.storyWindow) {
+      const through = await readRecentMessages(rt.chatId, true, analyzedId)
+      try {
+        analyzedIntact = Boolean(record.storyWindow.prefixDigest || (msgId && through.sources.some(row => row.id === msgId))) &&
+          lightEvidence(record, through.sources, false).unchanged
+      } catch { analyzedIntact = false }
+    } else {
+      analyzedIntact = analyzedIdx >= 0 &&
+        (!record.sourceRevision || sameSourceRevision(record.sourceRevision, sources[analyzedIdx])) &&
+        totalRead >= record.state.analyzedMessageCount
+    }
     if (analyzedIntact) return
+    const outsideUnverified = Boolean(record.storyWindow && !record.storyWindow.prefixDigest &&
+      (!msgId || !record.storyWindow.rows.some(row => row.id === msgId)))
     cancelRuntime(rt)
-    await markStale(rt, 'Chat history changed (edit, delete, or swipe). Use Rebuild to re-simulate from the current transcript.', eventOrigin(payload))
+    await markStale(rt, HISTORY_NOTICE, eventOrigin(payload), outsideUnverified)
     return
   }
 
@@ -1741,7 +1869,7 @@ async function reconcileHistoryEvent(
         return
       }
       cancelRuntime(rt)
-      await markStale(rt, 'Chat history changed (edit, delete, or swipe). Use Rebuild to re-simulate from the current transcript.', eventOrigin(payload))
+      await markStale(rt, HISTORY_NOTICE, eventOrigin(payload))
       return
     }
     // Metadata-only update or background swipe on the analyzed message without changing active text/swipe
@@ -1755,9 +1883,9 @@ async function reconcileHistoryEvent(
     const eventIdx = msgId ? sources.findIndex((s) => s.id === msgId) : -1
     if (eventIdx > analyzedIdx) {
       if (eventName === 'MESSAGE_SWIPED' && (payload as {action?: unknown}).action === 'navigated' &&
-          eventIdx === sources.length - 1 && sources[turnStart(sources) - 1]?.id === analyzedId &&
-          !rt.generation && record.config.enabled && record.config.autoUpdate && prepareMessageText(sources[eventIdx].content)) {
-        await runAnalysis(rt, 'update', 'auto', eventOrigin(payload), {messageId:sources[eventIdx].id, source:sources[eventIdx]})
+          eventIdx === sources.length - 1 && !rt.generation && record.config.enabled && record.config.autoUpdate && prepareMessageText(sources[eventIdx].content)) {
+        await runAnalysis(rt, record.state.stale && record.storyWindow ? 'light' : 'update', 'auto', eventOrigin(payload),
+          {messageId:sources[eventIdx].id, source:sources[eventIdx]})
       }
       return
     }
@@ -1768,8 +1896,12 @@ async function reconcileHistoryEvent(
     return
   }
 
+  // An event outside an unverified legacy prefix cannot be certified by an
+  // unchanged tip. Keep that distinction when choosing a repair path.
+  const outsideUnverified = Boolean(record.storyWindow && !record.storyWindow.prefixDigest &&
+    (!msgId || !record.storyWindow.rows.some(row => row.id === msgId)))
   cancelRuntime(rt)
-  await markStale(rt, 'Chat history changed (edit, delete, or swipe). Use Rebuild to re-simulate from the current transcript.', eventOrigin(payload))
+  await markStale(rt, HISTORY_NOTICE, eventOrigin(payload), outsideUnverified)
 }
 
 for (const ev of ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'SWIPE_EDITED'] as const) {
@@ -1988,7 +2120,7 @@ spindle.onFrontendMessage(async (payload: unknown, userId: string, frontendSessi
         void enqueue(rt, () => runAnalysis(rt, 'update', 'manual', origin, undefined, instruction))
         return
       }
-      const mode = msg.mode === 'rebuild' ? 'rebuild' : 'update'
+      const mode = msg.mode === 'rebuild' || msg.mode === 'light' ? msg.mode : 'update'
       void enqueue(rt, () => runAnalysis(rt, mode, 'manual', origin))
       return
     }

@@ -859,12 +859,14 @@ export function setup(ctx: SpindleFrontendContext) {
   titleGroup.append(locationEl, subtitleEl)
   const actions = el('div', 'la-actions')
   const analyzeBtn = el('button', 'la-btn la-btn-primary', 'Analyze')
-  const rebuildBtn = el('button', 'la-btn', 'Rebuild')
+  const lightBtn = el('button', 'la-btn', 'Light Rebuild')
+  lightBtn.title = 'Compare recent context and patch the saved Atlas without starting over.'
+  const rebuildBtn = el('button', 'la-btn la-btn-danger', 'Full Rebuild')
   const cancelBtn = el('button', 'la-btn la-btn-danger', 'Cancel')
   cancelBtn.hidden = true
   const settingsBtn = el('button', 'la-btn', 'Settings')
   settingsBtn.type = 'button'
-  actions.append(analyzeBtn, rebuildBtn, cancelBtn)
+  actions.append(analyzeBtn, lightBtn, cancelBtn)
   if (!messageMount) actions.append(settingsBtn)
   header.append(titleGroup, actions)
 
@@ -903,7 +905,13 @@ export function setup(ctx: SpindleFrontendContext) {
   editBtn.type = 'submit'
   const editHelp = el('div', 'la-subtitle', 'Edits this chat’s saved Atlas using the background model. Does not send a chat message.')
   editForm.append(editLabel, editHelp, editBtn)
-  settingsBox.append(connField, rebuildConnField, toggles, editForm)
+  const fullRebuild = el('details')
+  fullRebuild.append(
+    el('summary', undefined, 'Major changes & recovery'),
+    el('p', 'la-subtitle', 'Starts over from the full transcript. Use for a fork, a major rewrite, or a damaged save. Try Light Rebuild for routine fixes.'),
+    rebuildBtn,
+  )
+  settingsBox.append(connField, rebuildConnField, toggles, editForm, fullRebuild)
 
   // Banners
   const errorBanner = el('div', 'la-banner la-banner-error')
@@ -1729,12 +1737,14 @@ export function setup(ctx: SpindleFrontendContext) {
     const hasConn = !!state.config.connectionId
     const hasRebuildConn = !!(state.config.rebuildConnectionId ?? state.config.connectionId)
     analyzeBtn.disabled = !hasChat || !(state.atlas?.analyzedMessageId ? hasConn : hasRebuildConn) || state.busy
+    lightBtn.disabled = !hasChat || !hasConn || !state.atlas?.analyzedMessageId || state.busy
     rebuildBtn.disabled = !hasChat || !hasRebuildConn || state.busy
     editInput.disabled = !hasChat || !hasConn || state.busy
     editBtn.disabled = editInput.disabled || !state.atlas?.analyzedMessageId || state.atlas.stale || !editInput.value.trim()
     cancelBtn.hidden = !state.busy
     settingsBtn.classList.toggle('la-btn-active', state.settingsOpen)
     settingsBtn.setAttribute('aria-expanded', String(state.settingsOpen))
+    if (!state.settingsOpen) fullRebuild.open = false
     settingsBox.hidden = !messageMount && !state.settingsOpen
     if (messageMount) {
       settingsMenu.hidden = !state.settingsOpen
@@ -2013,15 +2023,22 @@ export function setup(ctx: SpindleFrontendContext) {
     renderAll()
   })
 
-  on(rebuildBtn, 'click', () => {
-    if (!state.activeChatId || state.busy) return
+  const requestRebuild = (mode: 'light' | 'rebuild') => {
+    const control = mode === 'light' ? lightBtn : rebuildBtn
+    if (!state.activeChatId || state.busy || control.disabled) return
     state.error = null
     state.busy = true
     state.stream = { phase: 'thinking', reasoning: '', outputChars: 0, outputTail: '' }
     state.thinkingOpen = true
-    state.statusMessage = 'Requesting fresh 3-layer rebuild…'
-    send({ type: 'analyze', chatId: state.activeChatId, mode: 'rebuild' })
+    state.statusMessage = mode === 'light' ? 'Comparing recent context…' : 'Requesting Full Rebuild…'
+    send({ type: 'analyze', chatId: state.activeChatId, mode })
     renderAll()
+  }
+  on(lightBtn, 'click', () => requestRebuild('light'))
+  on(rebuildBtn, 'click', () => {
+    if (!fullRebuild.open) return
+    fullRebuild.open = false
+    requestRebuild('rebuild')
   })
 
   on(cancelBtn, 'click', () => {

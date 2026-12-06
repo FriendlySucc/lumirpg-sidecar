@@ -2,7 +2,7 @@ import { localZoneIndex } from './charted-zones.js'
 import { extractJsonObject } from './geometry.js'
 import type { SourceRevision } from './generation-policy.js'
 import type { InternalState } from './internal-state.js'
-import { ANALYZE_STATE_FORMAT, agendaBackfill, projectAnalyzeState, applyAnalyzeState, projectOffscreenNotes } from './analyze-state.js'
+import { applyAnalyzeFields, ANALYZE_STATE_FORMAT, agendaBackfill, projectAnalyzeState, applyAnalyzeState, projectOffscreenNotes } from './analyze-state.js'
 import { ANALYZE_MAP_FORMAT, applyAnalyzeMap } from './analyze-map.js'
 import type { AtlasState } from './types.js'
 import type { PromptMessage } from './prompt.js'
@@ -76,7 +76,7 @@ export function prepareAnalyze(turn: PromptMessage[], map: AtlasState, state: In
   return {prompt, nextCt}
 }
 
-export function finishAnalyze(content: string, map: AtlasState, state: InternalState, nextCt?: string, player?: string | null) {
+export function finishAnalyze(content: string, map: AtlasState, state: InternalState, nextCt?: string, player?: string | null, preserveUnchanged = false) {
   const result = extractJsonObject(content)
   if (!isObject(result.statePatch) || !isObject(result.mapPatch) ||
       Object.keys(result).some(k => !['statePatch','mapPatch','tier'].includes(k)) ||
@@ -96,5 +96,5 @@ export function finishAnalyze(content: string, map: AtlasState, state: InternalS
     if ('world' in patch && !isObject(patch.world)) throw new Error('Invalid world patch; expected changed scalar fields.')
     patch.world = {...(isObject(patch.world) ? patch.world : {}), ct:nextCt}
   }
-  return {state:applyAnalyzeState(state,patch,player), map:applyAnalyzeMap(map,result.mapPatch), noStoryChanges}
+  return {state:preserveUnchanged ? applyAnalyzeFields(state,patch) : applyAnalyzeState(state,patch,player), map:applyAnalyzeMap(map,result.mapPatch), noStoryChanges}
 }

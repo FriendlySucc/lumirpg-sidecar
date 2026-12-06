@@ -14,7 +14,7 @@ For exported story history, import the lorebook into Lumiverse and attach it to 
 
 **Rebuild call budget:** A short Rebuild without an active Ledger normally takes one model call. A large Rebuild uses three: personal states, simulation states, and a single map pass covering local, region, world, and inactive floor plans. A separate read-only Ledger pass runs only for an already-revealed Ledger on the selected branch. Atlas checks activation locally; it does not ask the model whether to awaken it. The limit is four model calls per Rebuild, including a compact attempt and any automatic retry. If the budget or context window is insufficient, the previous Atlas is kept rather than silently dropping history. Routine Analyze still takes one call.
 
-Each grouped state/map request uses the full visible transcript and attached reference material, so choose a Rebuild connection with enough input context. After an interruption, click **Rebuild** again to resume compatible stages. For resume, use a fixed model and endpoint and either bind reasoning settings to the connection or turn off **Thinking** in Atlas Settings. Drafts are private to LumiAtlas; LumiBooks is optional. Unfinished drafts made with older reconstruction protocols restart under the current one. No saved Atlas migration is required.
+Each grouped state/map request uses the full visible transcript and attached reference material, so choose a Rebuild connection with enough input context. After an interruption, click **Full Rebuild** again to resume compatible stages. For resume, use a fixed model and endpoint and either bind reasoning settings to the connection or turn off **Thinking** in Atlas Settings. Drafts are private to LumiAtlas; LumiBooks is optional. Unfinished drafts made with older reconstruction protocols restart under the current one. No saved Atlas migration is required.
 
 1. After a normal assistant reply is saved, LumiAtlas makes one call on the selected background connection. First-time setup and explicit Rebuild send the full visible story in order, plus available persona, character card and world lore. Rebuild uses earlier travel to preserve discovered hubs and routes, and public deeds and reactions to reconstruct faction standings. It charts the wider setting from lore before the player explores it, maps the current site as a connected floor plan, and can prepare other relevant sites (such as the player's home) in advance. Open Map → Local → Zone to browse saved plans without moving the player. Rebuild shows how many story messages were included. Each request still has to fit the selected model's context window; LumiAtlas does not silently substitute a recent-only transcript.
 2. First build and Rebuild read enabled character-bound lorebook entries as well as chat-attached books, even if no keyword fired. Atlas uses the character card, those books and the visible branch to seed a setting-independent cast. An NPC doesn't need to meet the player first. Open **Off-Screen** to see the GM’s side of the world: where an absent NPC is, what they are doing now, what they plan to do next, and why. Atlas can choose a plausible workplace, route, or routine from the setting even if the protagonist has never met them. An NPC preparing to meet a contact is a plan, not proof the meeting happened. The storyteller can use the simulation for continuity without giving the protagonist knowledge they have not acquired.
@@ -28,6 +28,12 @@ Each grouped state/map request uses the full visible transcript and attached ref
 This means off-screen NPC locations/agendas, memories, relationships, plot
 threads and map pins can persist without the RP model rewriting the entire
 simulation after every reply.
+
+## Which maintenance action?
+
+- **Analyze** handles the next completed reply. Regenerations with a verified pre-turn checkpoint still use exact replay.
+- **Light Rebuild** in Atlas Settings checks the saved Atlas against recent edits, deletions, swipes, or missed replies using the **Updates** connection. It takes at most one call and does not reread lorebooks or send the full transcript. Atlas checks older revisions locally, sends only bounded comparison evidence, and applies a sparse patch. Untouched records and map layout stay put. It also works as a continuity check on a synced chat.
+- **Full Rebuild** lives under **Major changes & recovery**. Use it for a fork, changes beyond the repair window, or a damaged checkpoint. Some older saves can catch up immediately but lack the before-image to repair an edit that happened before this update. A successful Analyze or Light Rebuild starts recording recent revisions for future repairs. Light Rebuild never starts Full Rebuild on its own.
 
 ## Features
 
@@ -60,8 +66,8 @@ simulation after every reply.
 - **Live background progress**: optional reasoning and JSON streaming preview.
 - **Safety**: edits, deletions, swipes, regenerations and changed replies mark
   the simulation stale rather than silently overwriting the wrong turn.
-  A manual Rebuild re-simulates from the current transcript and verifies its
-  source before committing.
+  Light and Full Rebuild recheck the selected branch before and after the save.
+  If the evidence changes mid-run or a patch is rejected, the previous checkpoint is kept.
 
 ## Setup
 

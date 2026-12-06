@@ -108,6 +108,7 @@ export interface ChatConfig {
 }
 
 import type { InternalState } from './internal-state.js'
+import type { StoryWindow } from './light-rebuild.js'
 
 export interface UserConfig {
   connectionId: string | null
@@ -132,6 +133,9 @@ export interface ChatRecord {
   sourceRevision?: { id: string; role: string; swipe_id: number; content: string }
   processedGenerationId?: string
   previousTurn?: TurnCheckpoint
+  storyWindow?: StoryWindow
+  lightBlocked?: boolean
+  lightReconciled?: boolean
 }
 
 /** Stable base for all alternatives of targetId. Never nested. */
@@ -181,6 +185,6 @@ export type FrontendToBackendMessage =
   | { type: 'set_connection'; connectionId: string | null; target?: 'rebuild' }
   | { type: 'set_reasoning_mode'; reasoningMode: 'inherit' | 'off' }
   | { type: 'set_chat_config'; chatId: string; enabled?: boolean; autoUpdate?: boolean }
-  | { type: 'analyze'; chatId: string; mode: 'update' | 'rebuild' }
+  | { type: 'analyze'; chatId: string; mode: 'update' | 'light' | 'rebuild' }
   | { type: 'analyze'; chatId: string; mode: 'edit'; instruction: string }
   | { type: 'cancel'; chatId: string }

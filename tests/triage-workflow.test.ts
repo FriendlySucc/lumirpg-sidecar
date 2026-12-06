@@ -101,7 +101,7 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   const backend = process.env.LUMIATLAS_TEST_DIST ? '../dist/backend.js' : '../src/backend.js'
   await import(`${backend}?triage-workflow=${++sequence}`)
   const until = async (check:()=>boolean) => { for(let i=0;i<250;i++){if(check())return;await Bun.sleep(4)} throw new Error(`No terminal status: ${notices.at(-1)?.message}`) }
-  async function run(mode:'update'|'rebuild'|'auto'|'edit'='update', instruction?: string) {
+  async function run(mode:'update'|'light'|'rebuild'|'auto'|'edit'='update', instruction?: string) {
     const n = notices.length
     if(mode === 'auto') {
       const generationId = `g-${rows.at(-1)!.id}`
@@ -114,6 +114,299 @@ async function harness(rows: ReturnType<typeof msg>[], initial: Record<string, u
   }
   return {run,rows,result,requests,notices,bgReads,files,writes,until,send:(payload:Bag)=>frontend(payload,uid),event:(ev:string,payload:Bag)=>handlers.get(ev)!({chatId:chat,...payload},uid),init:async()=>{await frontend({type:'init',chatId:chat},uid);return notices.at(-1)!},rp:(context:Bag={},content='Next.')=>intercept([{role:'user',__isChatHistory:true,content}],{userId:uid,chatId:chat,...context})}
 }
+
+test('Light Rebuild catches up missed replies in one patch without re-reading lore or redrawing Atlas', async()=>{
+  const saved = legacy()
+  saved.internalState.sections.world = saved.internalState.sections.world.replace('<time>Dusk</time>', '<time><!-- deliberate formatting -->Dusk</time>')
+  const rows = [...old, msg('u2','user','I leave the column.'),msg('a2','assistant','The gate closes.'),msg('u3','user','I take the ferry.'),msg('a3','assistant','You reach the quay by nightfall.')]
+  const h = await harness(rows,{[legacyKey]:saved})
+  h.result.next = {statePatch:{world:{time:'Night',loc:'Quay'}}, mapPatch:{}}
+  const updated = await h.run('light')
+  expect(updated.status, updated.message).toBe('ready')
+  expect(h.requests).toHaveLength(1)
+  const prompt = h.requests[0].messages
+  expect(prompt[0].content).toContain('Light Rebuild')
+  expect(prompt[1].content).toContain('The gate closes.')
+  expect(prompt[1].content).toContain('You reach the quay by nightfall.')
+  expect(prompt[1].content).not.toContain('Old turn only')
+  expect(h.bgReads).toEqual([])
+  expect(updated.internalState.sections.world).toContain('<ct>30</ct>')
+  expect(updated.internalState.sections.world).toContain('<!-- deliberate formatting -->Night')
+  expect(updated.internalState.sections.inv).toBe(saved.internalState.sections.inv)
+  expect(updated.state.maps).toEqual(saved.state.maps)
+  expect(h.files.get(jsonKey).sourceRevision.id).toBe('a3')
+  expect(h.files.has(draftKey)).toBe(false)
+})
+
+test('Light Rebuild compares a recent edited reply with its saved before-image after restart', async()=>{
+  const rows = [...old, msg('u2','user','I look.'),msg('a2','assistant',`The clerk hands you a key. ${revealedLedger}`),msg('u3','user','I wait.'),msg('a3','assistant','The clerk closes the booth.')]
+  const h = await harness(rows)
+  // First establish the branch sequentially to test reconciliation, not Ledger reconstruction.
+  rows.splice(4,2)
+  h.result.next = {statePatch:{inv:{items:{key:{name:'Brass key'}}},world:{time:'Dusk'}},mapPatch:{}}
+  expect((await h.run()).status).toBe('ready')
+  rows.push(msg('u3','user','I wait.'),msg('a3','assistant','The clerk closes the booth.'))
+  h.result.next = quiet
+  expect((await h.run()).status).toBe('ready')
+  rows[3] = {...rows[3], swipe_id:1, content:'The clerk keeps the key.'}
+  h.event('MESSAGE_SWIPED',{message:rows[3],action:'navigated'})
+  await h.until(()=>h.notices.some(n=>n.status==='stale'))
+  const restart = await harness(rows,Object.fromEntries(h.files))
+  restart.result.next = {statePatch:{inv:{items:{key:null}}},mapPatch:{}}
+  const status = await restart.run('light')
+  expect(status.status,status.message).toBe('ready')
+  expect(status.internalState.ledger).toBeUndefined()
+  expect(status.internalState.sections.inv).not.toContain('Brass key')
+  const request = JSON.parse(restart.requests[0].messages[1].content)
+  expect(request.withdrawn[0].content).toContain('hands you a key')
+  expect(request.current[0].content).toContain('keeps the key')
+  expect(restart.requests).toHaveLength(1)
+  expect(restart.bgReads).toEqual([])
+  expect(status.internalState.sections.world).toContain('<ct>30</ct>')
+})
+
+test('Light Rebuild catches up an older save after Analyze reported a gap', async()=>{
+  const rows = [...old,msg('a2','assistant','The ferry docks.'),msg('a3','assistant','The gate closes.')]
+  const h = await harness(rows)
+  expect((await h.run()).status).toBe('stale')
+  const restart = await harness(rows,Object.fromEntries(h.files))
+  const updated = await restart.run('light')
+  expect(updated.status,updated.message).toBe('ready')
+  expect(updated.internalState.sections.world).toContain('<ct>30</ct>')
+  expect(restart.requests).toHaveLength(1)
+})
+
+test('a deep edit outside the verified Light Rebuild window does not dispatch a model', async()=>{
+  const rows = longRows()
+  const h = await harness(rows,{})
+  const fixture = stagedFixture()
+  ;(globalThis as Bag).spindle.generate.rawStream = fixture.stream
+  expect((await h.run('rebuild')).status).toBe('ready')
+  const before = structuredClone(h.files.get(jsonKey))
+  rows[1] = {...rows[1],content:'An entirely different opening.'}
+  const restart = await harness(rows,Object.fromEntries(h.files))
+  const status = await restart.run('light')
+  expect(status.message).toContain('Full Rebuild')
+  expect(restart.requests).toHaveLength(0)
+  expect(restart.files.get(jsonKey)).toEqual(before)
+  expect((await restart.init()).state.stale).toBe(true)
+})
+
+test('Light Rebuild rolls back if any comparison evidence changes during publication', async()=>{
+  const rows = [...old,msg('a2','assistant','I close the gate.'),msg('a3','assistant','Off to the docks.')]
+  const h = await harness(rows)
+  expect((await h.run('light')).status).toBe('ready')
+  const before = structuredClone(h.files.get(jsonKey))
+  rows[2] = {...rows[2],content:'The gate stays open.'}
+  h.result.next = {statePatch:{world:{time:'Night'}},mapPatch:{}}
+  h.result.duringSave = key => {
+    if (key !== jsonKey) return
+    h.result.duringSave = undefined
+    rows[2] = {...rows[2],content:'The gate is gone.'}
+  }
+  const start = h.notices.length
+  await h.send({type:'analyze',chatId:chat,mode:'light'})
+  await h.until(()=>h.notices.slice(start).some(n=>['idle','error','ready'].includes(n.status)))
+  expect(h.notices.at(-1)?.status).not.toBe('ready')
+  expect(h.files.get(jsonKey)).toEqual(before)
+  expect(h.files.has(commitKey)).toBe(false)
+  const restart = await harness(rows,Object.fromEntries(h.files))
+  expect((await restart.init()).state.stale).toBe(true)
+  expect(JSON.stringify(await restart.rp())).not.toContain('LumiAtlas scene brief')
+})
+
+test('Light Rebuild stays stale when evidence changes while closing the journal', async()=>{
+  const rows = [...old,msg('a2','assistant','The gate closes.'),msg('a3','assistant','The clerk waits.')]
+  const h = await harness(rows)
+  expect((await h.run('light')).status).toBe('ready')
+  rows[2] = {...rows[2],content:'The gate stays open.'}
+  h.result.next = {statePatch:{world:{time:'Night'}},mapPatch:{}}
+  const storage = (globalThis as Bag).spindle.userStorage
+  const del = storage.delete
+  storage.delete = async (path:string,...args:unknown[]) => {
+    await del(path,...args)
+    if (path === commitKey) rows[2] = {...rows[2],content:'The gate is gone.'}
+  }
+  const start = h.notices.length
+  await h.send({type:'analyze',chatId:chat,mode:'light'})
+  await h.until(()=>h.notices.slice(start).some(n=>n.status==='idle' || n.status==='stale' || n.status==='error'))
+  expect(h.notices.at(-1)?.status).not.toBe('ready')
+  const restart = await harness(rows,Object.fromEntries(h.files))
+  expect((await restart.init()).state.stale).toBe(true)
+  expect(JSON.stringify(await restart.rp())).not.toContain('LumiAtlas scene brief')
+})
+
+test('Light Rebuild catches a deletion masked by appended replies without replaying unrelated history', async()=>{
+  const rows = [...old,msg('a2','assistant','You buy a key.'),msg('a3','assistant','You wait.')]
+  const h = await harness(rows)
+  expect((await h.run('light')).status).toBe('ready')
+  rows.splice(2,1)
+  rows.push(msg('a4','assistant','The gate closes.'))
+  h.event('MESSAGE_DELETED',{messageId:'a2'})
+  await h.until(()=>h.notices.some(n=>n.status==='stale'))
+  expect(JSON.stringify(await h.rp())).not.toContain('LumiAtlas scene brief')
+  expect((await h.run('light')).status).toBe('ready')
+  const request = JSON.parse(h.requests.at(-1)!.messages[1].content)
+  expect(request.withdrawn[0].content).toBe('You buy a key.')
+  expect(request.current.map((m:Bag)=>m.content)).toEqual(['You wait.','The gate closes.'])
+  expect(h.requests).toHaveLength(2)
+})
+
+test('Light Rebuild preserves the post-build swipe base on a quiet check', async()=>{
+  const rows = [...old,msg('a2','assistant','Check the compass.')]
+  const h = await harness(rows)
+  expect((await h.run()).status).toBe('ready')
+  const before = h.files.get(jsonKey).previousTurn
+  h.result.next = {statePatch:{world:{time:'Dusk'}},mapPatch:{}}
+  expect((await h.run('light')).status).toBe('ready')
+  h.result.next = quiet
+  expect(h.files.get(jsonKey).previousTurn).toEqual(before)
+  rows[2] = {...rows[2],swipe_id:1,content:'The compass is missing.'}
+  expect((await h.run()).status).toBe('ready')
+  expect(h.requests[2].messages[0].content).not.toContain('Light Rebuild')
+  expect(h.bgReads).toEqual([])
+})
+
+test('a new completed reply auto-runs Light Rebuild when recent history is stale', async()=>{
+  const rows = [...old,msg('a2','assistant','The gate closes.'),msg('a3','assistant','The clerk waits.')]
+  const h = await harness(rows)
+  expect((await h.run('light')).status).toBe('ready')
+  rows[2] = {...rows[2],content:'The gate stays open.'}
+  h.event('MESSAGE_EDITED',{message:rows[2]})
+  await h.until(()=>h.notices.some(n=>n.status==='stale'))
+  rows.push(msg('u4','user','I leave.'),msg('a4','assistant','You reach the docks.'))
+  h.result.next = quiet
+  await h.run('auto')
+  expect(h.requests.at(-1)!.messages[0].content).toContain('Light Rebuild')
+  expect(h.files.get(jsonKey).sourceRevision.id).toBe('a4')
+  expect(h.files.get(jsonKey).state.stale).toBe(false)
+})
+
+test('a late history event does not invalidate a committed Light Rebuild', async()=>{
+  const rows = [...old,msg('a2','assistant','The gate closes.'),msg('a3','assistant','The clerk waits.')]
+  const h = await harness(rows)
+  expect((await h.run('light')).status).toBe('ready')
+  rows[2] = {...rows[2],content:'The gate stays open.'}
+  expect((await h.run('light')).status).toBe('ready')
+  h.event('MESSAGE_EDITED',{message:rows[2]})
+  await h.send({type:'set_chat_config',chatId:chat,autoUpdate:false})
+  expect((await h.init()).state.stale).toBe(false)
+})
+
+test('an older deletion outside a legacy repair window cannot be certified by Light Rebuild', async()=>{
+  const rows = [...longRows(),...old,msg('a2','assistant','The gate closes.')]
+  const h = await harness(rows)
+  expect((await h.run()).status).toBe('ready')
+  expect(h.files.get(jsonKey).storyWindow.prefixDigest).toBeUndefined()
+  const [removed] = rows.splice(4,1)
+  h.event('MESSAGE_DELETED',{messageId:removed.id})
+  await h.until(()=>h.notices.some(n=>n.status==='stale'))
+  expect((await h.run('light')).message).toContain('Full Rebuild')
+  expect(h.requests).toHaveLength(1)
+})
+
+test('Light Rebuild compares older evidence even when the last reply has a replay checkpoint', async()=>{
+  const rows = [...old,msg('a2','assistant','The gate closes.'),msg('a3','assistant','The clerk waits.'),msg('a4','assistant','You buy a key.')]
+  const h = await harness(rows.slice(0,4))
+  expect((await h.run('light')).status).toBe('ready')
+  h.rows.push(rows[4])
+  expect((await h.run()).status).toBe('ready')
+  h.rows[2] = {...h.rows[2],content:'The gate stays open.'}
+  h.rows[4] = {...h.rows[4],swipe_id:1,content:'You buy a lamp.'}
+  expect((await h.run('light')).status).toBe('ready')
+  const latest = h.requests.at(-1)!
+  expect(latest.messages[0].content).toContain('Light Rebuild')
+  expect(JSON.parse(latest.messages[1].content).withdrawn[0].content).toContain('The gate closes.')
+})
+
+test('a rejected Light Rebuild remains visibly stale and withheld after restart', async()=>{
+  const rows = [...old,msg('a2','assistant','The gate closes.'),msg('a3','assistant','The clerk waits.')]
+  const h = await harness(rows)
+  expect((await h.run('light')).status).toBe('ready')
+  rows[2] = {...rows[2],content:'The gate stays open.'}
+  h.result.next = {needsFullRebuild:true}
+  expect((await h.run('light')).status).toBe('error')
+  const restart = await harness(rows,Object.fromEntries(h.files))
+  expect((await restart.init()).state.stale).toBe(true)
+  expect(JSON.stringify(await restart.rp())).not.toContain('LumiAtlas scene brief')
+})
+
+test('Light Rebuild does not adopt an older reveal outside its verified evidence', async()=>{
+  const rows = [...longRows(),...old,msg('a2','assistant',`Open the gate. ${revealedLedger}`)]
+  rows[1] = {...rows[1],content:`An earlier moment. ${revealedLedger.replace('12/50','99/100')}`}
+  const h = await harness(rows)
+  expect((await h.run()).status).toBe('ready')
+  rows[rows.length-1] = {...rows.at(-1)!,content:'The gate stays shut.'}
+  // Invalidate the exact replay base with a change within the evidence window.
+  rows[rows.length-3] = {...rows.at(-3)!,content:'I change my mind.'}
+  const repaired = await h.run('light')
+  expect(repaired.status).toBe('ready')
+  expect(repaired.internalState.ledger).toBeUndefined()
+  expect(h.files.get(jsonKey).storyWindow.prefixDigest).toBeUndefined()
+})
+
+test('a refused legacy-only Light Rebuild stays withheld after restart without rewriting legacy', async()=>{
+  const h = await harness(old)
+  const before = structuredClone(h.files.get(legacyKey))
+  h.result.next = {needsFullRebuild:true}
+  expect((await h.run('light')).status).toBe('error')
+  const restart = await harness(old,Object.fromEntries(h.files))
+  expect((await restart.init()).state.stale).toBe(true)
+  expect(JSON.stringify(await restart.rp())).not.toContain('LumiAtlas scene brief')
+  expect(h.files.get(legacyKey)).toEqual(before)
+})
+
+test('an external checkpoint change after seed load blocks Light Rebuild without overwriting it', async()=>{
+  const h = await harness([...old,msg('a2','assistant','The gate closes.')])
+  expect((await h.run()).status).toBe('ready')
+  const external = structuredClone(h.files.get(jsonKey))
+  external.state.notes = ['Newer external checkpoint']
+  h.rows[1] = {...h.rows[1],content:'The sun stays up.'}
+  const hostChat = (globalThis as Bag).spindle.chat
+  const get = hostChat.getMessages
+  let changed = false
+  hostChat.getMessages = async (...args: unknown[]) => {
+    if (!changed) { changed = true; h.files.set(jsonKey,external) }
+    return get(...args)
+  }
+  expect((await h.run('light')).status).toBe('error')
+  expect(h.files.get(jsonKey)).toEqual(external)
+})
+
+test.each(['<!-- offset -->28','028'])('a quiet Light Rebuild preserves the legacy turn counter %s', async(counter)=>{
+  const saved = legacy()
+  saved.internalState.sections.world = saved.internalState.sections.world.replace('>28<',`>${counter}<`)
+  const h = await harness(old,{[legacyKey]:saved})
+  const result = await h.run('light')
+  expect(result.status,result.message).toBe('ready')
+  expect(result.internalState.sections.world).toBe(saved.internalState.sections.world)
+})
+
+test.each(['redraw','unfocused zone','evicted plan'])('Light Rebuild rejects a map patch that would cause %s', async(kind)=>{
+  const saved = legacy()
+  let atlas = applyAnalyzeMap(saved.state,{local:{id:'dock',name:'Dock',currentTileId:'pier',tiles:[{id:'pier',name:'Pier'}]},
+    region:{id:'river',name:'River',tiles:[{id:'bank',name:'Bank',x:0,y:0,w:15,h:15}]}})
+  if (kind === 'evicted plan') atlas = applyAnalyzeMap(atlas,{localZones:Array.from({length:20},(_,i)=>({id:`zone-${i}`,name:`Zone ${i}`,tiles:[{id:'door',name:'Door'}]}))})
+  Object.assign(saved.state,atlas)
+  const h = await harness([...old,msg('a2','assistant','You arrive at the market gate.')],{[legacyKey]:saved})
+  const mapPatch = kind === 'redraw' ? {region:{tiles:[{id:'bank',x:30}]}} :
+    {local:{id:'market',name:'Market',tiles:[{id:'gate',name:'Gate'}],...(kind === 'evicted plan' ? {currentTileId:'gate'} : {})}}
+  h.result.next = {statePatch:{world:{loc:'Market'}},mapPatch}
+  const result = await h.run('light')
+  expect(result.status).toBe('error')
+  expect(h.files.has(jsonKey)).toBe(false)
+})
+
+test('Light Rebuild never escalates to reconstruction on a refusal or a bad patch', async()=>{
+  for(const proposal of [{needsFullRebuild:true},{statePatch:{world:{ct:'99'}},mapPatch:{}}]) {
+    const h = await harness(old)
+    h.result.next = proposal
+    expect((await h.run('light')).status).toBe('error')
+    expect(h.requests).toHaveLength(1)
+    expect(h.bgReads).toEqual([])
+    expect(h.writes.every(path => path.includes('/repair-veto/'))).toBe(true)
+  }
+})
 
 test('first build requests an actionable arc and writes it through the compact path', async()=>{
   const h = await harness([...old,msg('a2','assistant','The ferry guild stopped accepting the old tokens.')],{})
